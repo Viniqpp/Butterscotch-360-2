@@ -463,3 +463,57 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
     xdkLog("BS: launcher chose %s\n", chosen ? outPath : "(nothing)");
     return chosen;
 }
+
+// ---- loading screen while a game's data.win is parsed ----------------------------------
+// Drawn from its own thread: the main thread is blocked in DataWin_parse. Xbox 360 D3D
+// devices belong to one thread at a time, so ownership is handed over and back.
+namespace {
+volatile bool g_loadingRun;
+HANDLE g_loadingThread;
+
+DWORD WINAPI loadingThread(LPVOID) {
+    g_dev->AcquireThreadOwnership();
+    LARGE_INTEGER freq, start, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&start);
+    float shown = 0.0f;
+    while (g_loadingRun) {
+        QueryPerformanceCounter(&now);
+        float t = (float)((now.QuadPart - start.QuadPart) / (double)freq.QuadPart);
+        shown += (0.92f - shown) * 0.004f; // no real progress figure: ease towards 92%
+        beginFrame(0.267f, 0.267f, 0.267f);
+        background(t, 0.55f);
+        float brandH = 54.0f, s = 4.0f;
+        brand(g_screenH - 8.0f - 18.0f - brandH, brandH);
+        text("LOADING...", g_screenW - 28.0f - textWidth("LOADING...", s), g_screenH - 8.0f - 18.0f - brandH * 0.5f - 4.0f * s, s, 1, 1, 1, 1);
+        waveBar(shown < 0.02f ? 0.02f : shown, t);
+        endFrame();
+    }
+    g_dev->BlockUntilIdle();
+    g_dev->ReleaseThreadOwnership();
+    return 0;
+}
+} // namespace
+
+void XdkLauncher_showLoading(void* device) {
+    g_dev = (IDirect3DDevice9*)device;
+    if (!g_dev || !initDevice()) { shutdown(); return; }
+    g_icon = loadPng("game:\\launcher\\icon.png", &g_iconW, &g_iconH);
+    g_wordmark = loadPng("game:\\launcher\\wordmark.png", &g_wordW, &g_wordH);
+    loadCover("deltarune");
+    loadCover("undertale");
+    g_loadingRun = true;
+    g_dev->ReleaseThreadOwnership();
+    g_loadingThread = CreateThread(NULL, 64 * 1024, loadingThread, NULL, 0, NULL);
+    if (!g_loadingThread) { g_loadingRun = false; g_dev->AcquireThreadOwnership(); shutdown(); }
+}
+
+void XdkLauncher_hideLoading() {
+    if (!g_loadingThread) return;
+    g_loadingRun = false;
+    WaitForSingleObject(g_loadingThread, INFINITE);
+    CloseHandle(g_loadingThread);
+    g_loadingThread = NULL;
+    g_dev->AcquireThreadOwnership();
+    shutdown();
+}

@@ -36,8 +36,20 @@ static void xdkWriteLog(const char* text) {
     static bool openTried = false; // read-only game:\ (Xenia, discs): don't retry per line
     if (!openTried) {
         openTried = true;
+        // Appended across runs: a crash (or console power-off) is followed by a relaunch, and
+        // chapter switches relaunch too, so overwriting would lose the interesting run.
         g_logFile = CreateFileA("game:\\butterscotch.log", GENERIC_WRITE, FILE_SHARE_READ, NULL,
-                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+        if (g_logFile != INVALID_HANDLE_VALUE) {
+            if (GetFileSize(g_logFile, NULL) > 2u * 1024u * 1024u) { // keep it small: start over
+                SetFilePointer(g_logFile, 0, NULL, FILE_BEGIN);
+                SetEndOfFile(g_logFile);
+            }
+            SetFilePointer(g_logFile, 0, NULL, FILE_END);
+            DWORD written = 0;
+            const char* mark = "\n===== new run =====\n";
+            WriteFile(g_logFile, mark, (DWORD)strlen(mark), &written, NULL);
+        }
     }
     if (g_logFile == INVALID_HANDLE_VALUE) return;
     DWORD written = 0;
@@ -550,10 +562,12 @@ VOID __cdecl main() {
     parseOpts.lazyLoadTextures = true;
     parseOpts.lazyLoadAudio = true;
     parseOpts.lazyLoadRooms = true;
+    XdkLauncher_showLoading(pd3dDevice);
     DataWin* dataWin = DataWin_parse(dataWinPath, parseOpts);
 
     if (!dataWin) {
         xdkLog("BS: FATAL: DataWin_parse returned NULL\n");
+        XdkLauncher_hideLoading();
         shutdownXdk(NULL, NULL, NULL, NULL, NULL, NULL, NULL, pd3dDevice, pD3D);
         return;
     }
@@ -615,6 +629,7 @@ VOID __cdecl main() {
     XdkFileSystem* xdkFs = XdkFileSystem_create(dataWinPath);
     FileSystem* fileSystem = (FileSystem*)xdkFs;
 
+    XdkLauncher_hideLoading(); // the renderer takes the device back
     xdkLog("BS: creating renderer\n");
     Renderer* renderer = D3D9Renderer_create(pd3dDevice);
     if (renderer && configRoot) { // CONFIG.JSN: "compressTextures": true compresses every page
