@@ -107,6 +107,48 @@ static void* d3d9TextureForIndex(D3D9Renderer* dr, int32_t index) {
     return s && s->hasContent ? s->tex : dr->whiteTexture;
 }
 
+// Our vertices are pre-transformed with the GPU's viewport/clipping off. The real Xenos
+// rasterizer mangles triangles whose corners lie far outside the target (Xenia does
+// not), which cut big scaled sprites along their diagonal (Deltarune Ch4's church light
+// beams). Such quads are clipped on the CPU first; attributes interpolate linearly.
+static int d3d9ClipQuad(const SpriteVertex* q, SpriteVertex* out, float minX, float minY, float maxX, float maxY) {
+    SpriteVertex a[8], b[8];
+    int n = 4;
+    for (int i = 0; i < 4; i++) a[i] = q[i];
+    for (int edge = 0; edge < 4 && n > 0; edge++) {
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            const SpriteVertex& p0 = a[i];
+            const SpriteVertex& p1 = a[(i + 1) % n];
+            float d0, d1; // signed distance inside the edge (>= 0 is inside)
+            switch (edge) {
+                case 0: d0 = p0.x - minX; d1 = p1.x - minX; break;
+                case 1: d0 = maxX - p0.x; d1 = maxX - p1.x; break;
+                case 2: d0 = p0.y - minY; d1 = p1.y - minY; break;
+                default: d0 = maxY - p0.y; d1 = maxY - p1.y; break;
+            }
+            if (d0 >= 0) b[m++] = p0;
+            if ((d0 >= 0) != (d1 >= 0) && m < 8) {
+                float t = d0 / (d0 - d1);
+                SpriteVertex v;
+                v.x = p0.x + (p1.x - p0.x) * t; v.y = p0.y + (p1.y - p0.y) * t;
+                v.z = 0.0f; v.w = 1.0f;
+                v.u = p0.u + (p1.u - p0.u) * t; v.v = p0.v + (p1.v - p0.v) * t;
+                v.r = p0.r + (p1.r - p0.r) * t; v.g = p0.g + (p1.g - p0.g) * t;
+                v.b = p0.b + (p1.b - p0.b) * t; v.a = p0.a + (p1.a - p0.a) * t;
+                b[m++] = v;
+            }
+        }
+        n = m;
+        for (int i = 0; i < n; i++) a[i] = b[i];
+    }
+    int count = 0;
+    for (int i = 1; i + 1 < n; i++) { // fan
+        out[count++] = a[0]; out[count++] = a[i]; out[count++] = a[i + 1];
+    }
+    return count;
+}
+
 static void flushBatch(D3D9Renderer* dr) {
     if (!dr) return;
     if (!dr->sceneActive) { dr->quadCount = 0; return; }
@@ -122,14 +164,28 @@ static void flushBatch(D3D9Renderer* dr) {
         // the non-portable QUADLIST primitive type.
         SpriteVertex* source = (SpriteVertex*)dr->vertexData;
         SpriteVertex* triangles = (SpriteVertex*)dr->triangleData;
+        // Current target size in real pixels: far-off corners are clipped to it plus a margin.
+        float tw = (float)dr->windowW, th = (float)dr->windowH;
+        D3D9Surface* target = d3d9Surface(dr, dr->boundTarget);
+        if (target) { tw = target->allocW * target->scale; th = target->allocH * target->scale; }
+        const float farOut = 2048.0f, margin = 256.0f;
+        int32_t vertexCount = 0;
         for (int32_t i = 0; i < dr->quadCount; ++i) {
             SpriteVertex* q = source + i * D3D9_VERTS_PER_QUAD;
-            SpriteVertex* t = triangles + i * 6;
+            SpriteVertex* t = triangles + vertexCount;
+            bool outside = false;
+            for (int k = 0; k < 4; k++)
+                if (q[k].x < -farOut || q[k].y < -farOut || q[k].x > tw + farOut || q[k].y > th + farOut) outside = true;
+            if (outside) {
+                vertexCount += d3d9ClipQuad(q, t, -margin, -margin, tw + margin, th + margin);
+                continue;
+            }
             t[0] = q[0]; t[1] = q[1]; t[2] = q[2];
             t[3] = q[0]; t[4] = q[2]; t[5] = q[3];
+            vertexCount += 6;
         }
-        hr = dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, dr->quadCount * 2,
-                                  triangles, sizeof(SpriteVertex));
+        hr = vertexCount ? dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, vertexCount / 3,
+                                                triangles, sizeof(SpriteVertex)) : S_OK;
     }
     if (FAILED(hr)) logInfo("BS: D3D9 quad batch flush failed: hr=0x%08X\n", (unsigned)hr);
     dr->quadCount = 0;
@@ -839,7 +895,7 @@ static void d3d9Init(Renderer* renderer, DataWin* dataWin) {
         logWarn("%s", "D3D9: vertex staging allocation failed\n");
         return;
     }
-    dr->triangleData = malloc(D3D9_MAX_QUADS * 6u * sizeof(SpriteVertex));
+    dr->triangleData = malloc(D3D9_MAX_QUADS * 18u * sizeof(SpriteVertex)); // a clipped quad: up to 6 triangles
     if (!dr->triangleData) {
         logWarn("%s", "D3D9: triangle staging allocation failed\n");
         return;
