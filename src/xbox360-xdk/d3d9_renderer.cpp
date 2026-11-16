@@ -1078,6 +1078,7 @@ static void d3d9BeginFrame(Renderer* renderer, int32_t gameW, int32_t gameH, int
     dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
     dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
     dev->SetRenderState(D3DRS_ALPHAREF, 0);
+    dev->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER); // GameMaker discards alpha <= ref; the D3D default (ALWAYS) never discards
     dev->SetRenderState(D3DRS_COLORWRITEENABLE,
         D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN |
         D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA);
@@ -2571,8 +2572,11 @@ static void d3d9GpuSetShader(Renderer* r, int32_t i) {
     ID3DXConstantTable* t = ps ? d3d9ShaderTable(dr, i) : NULL;
     if (t) {
         D3DXHANDLE h;
-        if ((h = t->GetConstantByName(NULL, "gm_AlphaTestEnabled")) != NULL) t->SetBool(Dev(dr), h, FALSE);
-        if ((h = t->GetConstantByName(NULL, "gm_AlphaRefValue")) != NULL) t->SetFloat(Dev(dr), h, 0.0f);
+        DWORD alphaTest = FALSE, alphaRef = 0;
+        Dev(dr)->GetRenderState(D3DRS_ALPHATESTENABLE, &alphaTest);
+        Dev(dr)->GetRenderState(D3DRS_ALPHAREF, &alphaRef);
+        if ((h = t->GetConstantByName(NULL, "gm_AlphaTestEnabled")) != NULL) t->SetBool(Dev(dr), h, alphaTest);
+        if ((h = t->GetConstantByName(NULL, "gm_AlphaRefValue")) != NULL) t->SetFloat(Dev(dr), h, alphaRef / 255.0f);
         if ((h = t->GetConstantByName(NULL, "gm_PS_FogEnabled")) != NULL) t->SetBool(Dev(dr), h, dr->fog[3] > 0.0f);
         if ((h = t->GetConstantByName(NULL, "gm_FogColour")) != NULL) t->SetFloatArray(Dev(dr), h, dr->fog, 4);
     }
