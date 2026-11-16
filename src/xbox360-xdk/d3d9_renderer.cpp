@@ -1247,9 +1247,10 @@ static void d3d9BeginFrame(Renderer* renderer, int32_t gameW, int32_t gameH, int
     // Disable viewport transform — we use pre-transformed screen-space vertices
     dev->SetRenderState(D3DRS_VIEWPORTENABLE, FALSE);
 
-    // Point filtering — pixel-perfect for 2D sprite games like Undertale
-    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    // Point filtering (pixel-perfect) unless the game asked for gpu_set_texfilter(true).
+    DWORD filter = renderer->texFilter ? D3DTEXF_LINEAR : D3DTEXF_POINT;
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, filter);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, filter);
     dev->SetSamplerState(0, D3DSAMP_ADDRESSU, (dr->texRepeat ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP));
     dev->SetSamplerState(0, D3DSAMP_ADDRESSV, (dr->texRepeat ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP));
 }
@@ -2582,7 +2583,70 @@ static void d3d9SurfaceCopy(Renderer* r, int32_t dest, int32_t dx, int32_t dy, i
 }
 // shortcut: no CPU readback (surface_getpixel, buffer_get_surface); resolved
 // textures are tiled in Xenon memory and would need XGUntileSurface.
-static bool d3d9SurfaceGetPixels(Renderer* r, int32_t id, uint8_t* rgba) { (void)r; (void)id; (void)rgba; return false; }
+// Surface textures are tiled (the GPU's native layout); XGUntileSurface / XGTileSurface
+// convert to and from plain rows. Pixels are top-down RGBA8 at the logical size.
+static IDirect3DTexture9* d3d9SurfaceResolved(D3D9Renderer* dr, int32_t id, D3D9Surface** out) {
+    D3D9Surface* s = d3d9Surface(dr, id);
+    if (!s || !s->tex) return NULL;
+    if (id == dr->boundTarget && dr->sceneActive) { // its latest drawing is still in EDRAM
+        flushBatch(dr);
+        Dev(dr)->Resolve(D3DRESOLVE_RENDERTARGET0, NULL, (IDirect3DBaseTexture9*)s->tex, NULL, 0, 0, NULL, 1.0f, 0, NULL);
+        s->hasContent = true;
+    }
+    Dev(dr)->BlockUntilIdle(); // the GPU must be done writing it
+    *out = s;
+    return (IDirect3DTexture9*)s->tex;
+}
+
+static bool d3d9SurfaceGetPixels(Renderer* r, int32_t id, uint8_t* rgba) {
+    D3D9Renderer* dr = (D3D9Renderer*)r;
+    D3D9Surface* s = NULL;
+    IDirect3DTexture9* tex = d3d9SurfaceResolved(dr, id, &s);
+    if (!tex || !rgba) return false;
+    UINT realW = (UINT)(s->allocW * s->scale), realH = (UINT)(s->allocH * s->scale);
+    DWORD* lin = (DWORD*)malloc((size_t)realW * realH * 4);
+    D3DLOCKED_RECT lr;
+    if (!lin || FAILED(tex->LockRect(0, &lr, NULL, D3DLOCK_READONLY))) { free(lin); return false; }
+    if (s->hasContent) XGUntileSurface(lin, realW * 4, NULL, lr.pBits, realW, realH, NULL, 4);
+    else memset(lin, 0, (size_t)realW * realH * 4);
+    tex->UnlockRect(0);
+    for (int32_t y = 0; y < s->h; y++)
+        for (int32_t x = 0; x < s->w; x++) { // nearest texel when the surface is stored reduced
+            DWORD c = lin[(size_t)(UINT)(y * s->scale) * realW + (UINT)(x * s->scale)];
+            uint8_t* o = rgba + ((size_t)y * s->w + x) * 4;
+            o[0] = (uint8_t)(c >> 16); o[1] = (uint8_t)(c >> 8); o[2] = (uint8_t)c; o[3] = (uint8_t)(c >> 24);
+        }
+    free(lin);
+    return true;
+}
+
+static bool d3d9SurfaceSetPixels(Renderer* r, int32_t id, const uint8_t* rgba) {
+    D3D9Renderer* dr = (D3D9Renderer*)r;
+    D3D9Surface* s = NULL;
+    IDirect3DTexture9* tex = d3d9SurfaceResolved(dr, id, &s);
+    if (!tex || !rgba) return false;
+    UINT realW = (UINT)(s->allocW * s->scale), realH = (UINT)(s->allocH * s->scale);
+    DWORD* lin = (DWORD*)calloc((size_t)realW * realH, 4);
+    if (!lin) return false;
+    for (UINT y = 0; y < realH; y++)
+        for (UINT x = 0; x < realW; x++) {
+            int32_t sx = (int32_t)(x / s->scale), sy = (int32_t)(y / s->scale);
+            if (sx >= s->w || sy >= s->h) continue;
+            const uint8_t* i = rgba + ((size_t)sy * s->w + sx) * 4;
+            lin[(size_t)y * realW + x] = D3DCOLOR_ARGB(i[3], i[0], i[1], i[2]);
+        }
+    D3DLOCKED_RECT lr;
+    bool ok = SUCCEEDED(tex->LockRect(0, &lr, NULL, 0));
+    if (ok) {
+        XGTileSurface(lr.pBits, realW, realH, NULL, lin, realW * 4, NULL, 4);
+        tex->UnlockRect(0);
+        s->hasContent = true;
+        if (id == dr->boundTarget && dr->sceneActive) // EDRAM holds the bound copy: replace it too
+            d3d9BlitTexture(dr, s->tex, s->allocW, s->allocH, 0, 0, s->w, s->h, 0.0f, 0.0f, s->scale);
+    }
+    free(lin);
+    return ok;
+}
 static uint32_t d3d9SpriteGetTexture(Renderer* r, int32_t tpagIndex) {
     D3D9Renderer* dr = (D3D9Renderer*)r;
     DataWin* dw = r->dataWin;
@@ -2808,6 +2872,7 @@ static bool d3d9GpuGetBlendEnable(Renderer* r) {
 }
 static void d3d9GpuSetTexFilter(Renderer* r, bool enable) {
     flushBatch((D3D9Renderer*)r);
+    r->texFilter = enable;
     IDirect3DDevice9* d = Dev((D3D9Renderer*)r);
     DWORD f = enable ? D3DTEXF_LINEAR : D3DTEXF_POINT;
     d->SetSamplerState(0, D3DSAMP_MINFILTER, f);
@@ -3017,6 +3082,7 @@ static void d3d9InitializeRendererVtable(void) {
     d3d9RendererVtable.surfaceFree = d3d9SurfaceFree;
     d3d9RendererVtable.surfaceCopy = d3d9SurfaceCopy;
     d3d9RendererVtable.surfaceGetPixels = d3d9SurfaceGetPixels;
+    d3d9RendererVtable.surfaceSetPixels = d3d9SurfaceSetPixels;
     d3d9RendererVtable.spriteGetTexture = d3d9SpriteGetTexture;
     d3d9RendererVtable.surfaceGetTexture = d3d9SurfaceGetTexture;
     d3d9RendererVtable.textureGetTexelWidth = d3d9TextureGetTexelWidth;

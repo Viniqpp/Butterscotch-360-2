@@ -6,6 +6,10 @@ root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src
 builtins = set()
 for path in glob.glob(os.path.join(root, "*.c")):
     builtins |= set(re.findall(r'VM_registerBuiltin\(\s*\w+\s*,\s*"([^"]+)"', open(path, encoding="utf-8", errors="replace").read()))
+# The Xbox 360 build registers extra functions in xdk_builtins.cpp (string literals there).
+xdk = os.path.join(root, "xbox360-xdk", "xdk_builtins.cpp")
+if os.path.exists(xdk):
+    builtins |= set(re.findall(r'"([a-z_][a-z_0-9]*)"', open(xdk, encoding="utf-8", errors="replace").read()))
 
 total = collections.Counter()
 for win in sys.argv[1:]:

@@ -66,6 +66,13 @@ static RValue bi_sprite_duplicate(VMContext* ctx, RValue* args, int32_t argCount
     return RValue_makeReal((GMLReal)slot);
 }
 
+// os_get_info(): GameMaker returns a ds_map of platform details; an empty one keeps
+// games that read keys from it (ds_map_find_value) working.
+static RValue bi_os_get_info(VMContext* ctx, RValue* args, int32_t argCount) {
+    BuiltinFunc create = VM_findBuiltin(ctx, "ds_map_create");
+    return create ? create(ctx, args, 0) : RValue_makeReal(-1.0);
+}
+
 void XdkBuiltins_register(VMContext* vm) {
     reg(vm, "gpu_set_texrepeat", (BuiltinFunc)bi_gpu_set_texrepeat);
     reg(vm, "gpu_set_tex_repeat", (BuiltinFunc)bi_gpu_set_texrepeat);
@@ -97,6 +104,8 @@ void XdkBuiltins_register(VMContext* vm) {
     reg(vm, "audio_start_recording", (BuiltinFunc)bi_minus_one);
     reg(vm, "audio_stop_recording", (BuiltinFunc)bi_undefined);
     reg(vm, "gif_open", (BuiltinFunc)bi_minus_one);
+    reg(vm, "os_get_info", (BuiltinFunc)bi_os_get_info);
+    reg(vm, "audio_get_recorder_info", (BuiltinFunc)bi_minus_one);
 
     // VM_create already resolved every call site; point the ones it left unresolved at the
     // functions registered above.
