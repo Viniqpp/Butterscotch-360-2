@@ -8,3 +8,5 @@ typedef struct {
 } XdkFileSystem;
 
 XdkFileSystem* XdkFileSystem_create(const char* dataWinPath);
+
+void XdkFileSystem_setGameRoot(const char* root);

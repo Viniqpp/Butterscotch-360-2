@@ -14,6 +14,7 @@
 #include "runner_gamepad.h"
 #include <malloc.h>
 #include "vm.h"
+#include "xdk_launcher.h"
 #include "data_win.h"
 #include "json_reader.h"
 #include "utils.h"
@@ -43,7 +44,7 @@ static void xdkWriteLog(const char* text) {
     WriteFile(g_logFile, text, (DWORD)strlen(text), &written, NULL);
 }
 
-static void xdkLog(const char* format, ...) {
+void xdkLog(const char* format, ...) { // also used by xdk_launcher.cpp
     char line[1024];
     va_list va;
     va_start(va, format);
@@ -64,6 +65,25 @@ void platformLog(const logType type, const char* format, va_list va) {
 // Segments are normalised so ".." never climbs above game:\ (where the launcher sits).
 static char g_nextGame[256];
 static char g_nextArgs[256];
+// The running game's folder: "game:" for a game at the root, or game:\games\<Group>\<Name>
+// style folders below it. game_change paths and the save area are relative to it.
+static char g_gameRoot[260] = "game:";
+
+static void xdkSetGameRoot(const char* dataWinPath) {
+    // game:\games\Deltarune\chapter5_windows\data.win -> game:\games\Deltarune
+    // game:\games\Other\MyGame\data.win -> game:\games\Other\MyGame
+    strcpy(g_gameRoot, "game:");
+    if (_strnicmp(dataWinPath, "game:\\games\\", 12)) return;
+    const char* p = dataWinPath + 12;
+    const char* end = strchr(p, '\\');
+    if (!end) return;
+    if (!_strnicmp(p, "Other\\", 6)) { // one more level: Other\<Name>
+        const char* next = strchr(end + 1, '\\');
+        if (next) end = next;
+    }
+    snprintf(g_gameRoot, sizeof(g_gameRoot), "%.*s", (int)(end - dataWinPath), dataWinPath);
+}
+
 static void xdkPrepareGameChange(Runner* runner) {
     const char* params = runner->pendingLaunchParameters;
     const char* wd = runner->pendingWorkingDirectory ? runner->pendingWorkingDirectory : "";
@@ -81,7 +101,7 @@ static void xdkPrepareGameChange(Runner* runner) {
     char joined[512];
     // An absolute host path (C:\...) means nothing on the console: keep only the relative part.
     snprintf(joined, sizeof(joined), "%s\\%.*s", strchr(wd, ':') ? "" : wd, (int)relLen, rel);
-    strcpy(g_nextGame, "game:");
+    strcpy(g_nextGame, g_gameRoot);
     for (char* seg = strtok(joined, "\\/"); seg; seg = strtok(NULL, "\\/")) {
         if (!strcmp(seg, ".") || !seg[0]) continue;
         if (!strcmp(seg, "..")) {
@@ -374,6 +394,8 @@ static WORD xdkScriptedButtons(uint32_t step) {
     return mask;
 }
 
+WORD xdkScriptedButtonsAt(uint32_t frame) { return g_inputScriptCount ? xdkScriptedButtons(frame) : 0; }
+
 // ===[ Main Entry Point ]===
 
 VOID __cdecl main() {
@@ -473,6 +495,11 @@ VOID __cdecl main() {
     }
 
     xdkLoadInputScript();
+    // Nothing chosen yet (no game_change, no BOOT.TXT) and a games\ folder: show the launcher.
+    static char launcherPath[260];
+    if (!dataWinPath && GetFileAttributesA("game:\\games") != INVALID_FILE_ATTRIBUTES &&
+        XdkLauncher_run(pd3dDevice, launcherPath, sizeof(launcherPath)))
+        dataWinPath = launcherPath;
     xdkLog("BS: searching for data.win\n");
     char msg[256];
     for (int i = 0; !dataWinPath && searchPaths[i]; i++) {
@@ -493,6 +520,9 @@ VOID __cdecl main() {
         return;
     }
     if (strlen(dataWinPath) < sizeof(g_d3d9DataWinPath)) strcpy(g_d3d9DataWinPath, dataWinPath);
+    xdkSetGameRoot(dataWinPath);
+    XdkFileSystem_setGameRoot(g_gameRoot);
+    xdkLog("BS: game root %s\n", g_gameRoot);
     { // Each data.win (e.g. every Deltarune chapter) has its own shaders\ folder.
         const char* slash = strrchr(dataWinPath, '\\');
         size_t dirLen = slash ? (size_t)(slash - dataWinPath + 1) : 0;

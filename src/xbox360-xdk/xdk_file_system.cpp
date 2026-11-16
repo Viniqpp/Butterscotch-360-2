@@ -11,7 +11,9 @@
 #ifndef INVALID_FILE_ATTRIBUTES
 #define INVALID_FILE_ATTRIBUTES ((DWORD)-1) // Win32 value; not in the XDK headers
 #endif
-#define XDK_SAVE_DIR "game:\\saves\\"
+// Per-game save area: game:\saves\ for a game at the root, game:\saves\<Name>\ for one
+// under game:\games\...\<Name>\ (set by XdkFileSystem_setGameRoot).
+static char g_saveDir[128] = "game:\\saves\\";
 
 // Resolves "." and ".." in a backslash path in place, never above the device
 // root ("game:\"), so game paths still cannot escape it. Deltarune chapters
@@ -74,11 +76,11 @@ static char* xdkResolvePath(FileSystem* fs, const char* relativePath) {
     // Empty paths and folders (working_directory) stay in the game's folder.
     // shortcut: a write to a file that ships with the game updates the shipped copy.
     if (!absolute && relLen > 0) {
-        static const char saveDir[] = XDK_SAVE_DIR;
-        char* saved = (char*)malloc(sizeof(saveDir) + relLen);
+        size_t dirLen = strlen(g_saveDir);
+        char* saved = (char*)malloc(dirLen + relLen + 1);
         if (saved) {
-            memcpy(saved, saveDir, sizeof(saveDir) - 1);
-            memcpy(saved + sizeof(saveDir) - 1, relativePath, relLen + 1);
+            memcpy(saved, g_saveDir, dirLen);
+            memcpy(saved + dirLen, relativePath, relLen + 1);
             for (char* p = saved; *p; ++p) {
                 if (*p == '/') *p = '\\';
             }
@@ -466,6 +468,23 @@ XdkFileSystem* XdkFileSystem_create(const char* dataWinPath) {
     } else {
         strcpy(xfs->basePath, "game:\\");
     }
-    CreateDirectoryA("game:\\saves", NULL); // shared save area; fails harmlessly if it exists or game:\ is read-only
+    CreateDirectoryA("game:\\saves", NULL); // fails harmlessly if it exists or game:\ is read-only
+    if (strcmp(g_saveDir, "game:\\saves\\")) {
+        char dir[128];
+        strcpy(dir, g_saveDir);
+        dir[strlen(dir) - 1] = 0; // CreateDirectory rejects a trailing backslash on Xenia
+        CreateDirectoryA(dir, NULL);
+    }
     return xfs;
+}
+
+// Called before XdkFileSystem_create: `root` is the game's folder ("game:" or
+// "game:\games\Deltarune"); its last component names the save area.
+void XdkFileSystem_setGameRoot(const char* root) {
+    const char* name = strrchr(root, '\\');
+    if (!name || !strncmp(root, "game:", 5) && !strchr(root, '\\')) {
+        strcpy(g_saveDir, "game:\\saves\\");
+        return;
+    }
+    snprintf(g_saveDir, sizeof(g_saveDir), "game:\\saves\\%s\\", name + 1);
 }

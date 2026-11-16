@@ -203,3 +203,7 @@ double _xdk_monotonic_ms(void);
 
 // Guard so utils.h knows NOT to define its GCC-specific versions of these macros.
 #define BUTTERSCOTCH_MSVC_COMPAT 1
+
+#ifndef INVALID_FILE_ATTRIBUTES
+#define INVALID_FILE_ATTRIBUTES ((DWORD)-1) /* missing from the XDK headers */
+#endif

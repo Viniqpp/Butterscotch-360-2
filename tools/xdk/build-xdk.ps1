@@ -23,6 +23,7 @@ param(
     [string] $MSBuild = '',
     [switch] $CheckOnly,
     [switch] $Package,       # stage dist\<Target>\default.xex for FTP to Aurora
+    [string] $Game = "",     # with -DataWin: Deltarune, Undertale or Other\<Name> (default: detected)
     [string] $DataWin = ''   # optional data.win to stage next to default.xex
 )
 
@@ -105,11 +106,25 @@ if ($Package) {
     $dist = "$repo\dist\$Target"
     New-Item -ItemType Directory -Force $dist | Out-Null
     Copy-Item $xex.FullName "$dist\default.xex" -Force   # Aurora launches default.xex
+    # Launcher layout: each game in games\<Group>, art in launcher\ (all optional for the player).
+    foreach ($d in 'games\Undertale', 'games\Other', 'launcher\covers',
+                   'games\Deltarune\chapter1_windows', 'games\Deltarune\chapter2_windows', 'games\Deltarune\chapter3_windows',
+                   'games\Deltarune\chapter4_windows', 'games\Deltarune\chapter5_windows') {
+        New-Item -ItemType Directory -Force "$dist\$d" | Out-Null
+    }
+    if (Test-Path "$repo\assets\launcher") { Copy-Item "$repo\assets\launcher\*" "$dist\launcher\" -Recurse -Force }
     if ($DataWin) {
+        $gameDir = Split-Path (Resolve-Path $DataWin)
+        if (-not $Game) {
+            if (Test-Path "$gameDir\chapter1_windows") { $Game = 'Deltarune' }
+            elseif ((Split-Path $gameDir -Leaf) -match 'undertale') { $Game = 'Undertale' }
+            else { $Game = "Other\$(Split-Path $gameDir -Leaf)" }
+        }
+        $dist = "$dist\games\$Game"
+        New-Item -ItemType Directory -Force $dist | Out-Null
         Copy-Item $DataWin "$dist\data.win" -Force
         # Audio groups, external music and options live next to data.win; games such
         # as Deltarune wait forever in their first room if an audio group is missing.
-        $gameDir = Split-Path (Resolve-Path $DataWin)
         # Sub-folders (incl. lang*.json) come along too, so passing Deltarune's launcher data.win stages
         # every chapter (chapterN_windows\data.win) for its chapter select.
         Get-ChildItem $gameDir -Recurse -File | Where-Object { $_.Extension -in '.win', '.dat', '.ogg', '.ini', '.json' } | ForEach-Object {
@@ -123,5 +138,5 @@ if ($Package) {
             }
         }
     }
-    Write-Host "Staged for FTP: $dist"
+    Write-Host "Staged for FTP: $repo\dist\$Target"
 }
