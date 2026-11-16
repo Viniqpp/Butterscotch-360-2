@@ -50,6 +50,7 @@ typedef struct {
     uint32_t* pageBytes;
     uint8_t* pageFailed;   // decode/upload failed: do not retry every draw
     uint32_t frameCounter;
+    void* prefetchedRoom;  // Room* whose pages were last prefetched
     void* loader;          // D3D9Loader: background page decoding
     float fog[4];          // gpu_set_fog colour, [3] = 1 while enabled
     bool texRepeat;        // gpu_set_texrepeat

@@ -50,7 +50,17 @@ struct XdkSoundInstance {
     float pitch;
     float sondVolume;
     float sondPitch;
+
+    // Streaming (long OGGs): decoded a chunk at a time instead of all at once.
+    stb_vorbis* vorbis;     // open decoder; pcmData is NULL and pcmSize is the virtual length
+    uint8_t* oggOwned;      // OGG bytes the decoder reads, when this instance owns them
+    short* streamBuf;       // XDK_STREAM_BUFFERS ring slots of XDK_STREAM_CHUNK frames
+    uint32_t streamNext;
+    bool streamEnded;
 };
+
+#define XDK_STREAM_CHUNK 8192    // frames per buffer (~0.19 s at 44.1 kHz)
+#define XDK_STREAM_BUFFERS 8     // ring size; at most BUFFERS-1 queued, so a slot is free when reused
 
 struct XdkInstanceArray {
     XdkSoundInstance instances[XDK_MAX_SOUND_INSTANCES];
@@ -110,6 +120,14 @@ static void destroyInstance(XdkSoundInstance* inst) {
         inst->pVoice->DestroyVoice();
         inst->pVoice = NULL;
     }
+    if (inst->vorbis) {
+        stb_vorbis_close(inst->vorbis);
+        inst->vorbis = NULL;
+    }
+    free(inst->oggOwned);
+    inst->oggOwned = NULL;
+    free(inst->streamBuf);
+    inst->streamBuf = NULL;
     if (inst->pcmData) {
         if (inst->owner) {
             if (inst->owner->activePcmBytes >= inst->pcmSize)
@@ -238,6 +256,8 @@ static void xdkAudioDestroy(AudioSystem* audio) {
     free(xa);
 }
 
+static void xdkStreamFill(XdkSoundInstance* inst, int maxChunks);
+
 static void xdkAudioUpdate(AudioSystem* audio, float deltaTime) {
     XdkAudioSystem* xa = (XdkAudioSystem*)audio;
     if (!xa->initialized) return;
@@ -271,6 +291,7 @@ static void xdkAudioUpdate(AudioSystem* audio, float deltaTime) {
         }
 
         if (groupGainsChanged) xdkApplyInstanceVolume(audio, inst);
+        if (inst->vorbis && !inst->paused) xdkStreamFill(inst, 2);
 
         // Check if playback finished
         XAUDIO2_VOICE_STATE state;
@@ -292,6 +313,78 @@ static uint16_t xdkReadLE16(const uint8_t* p) {
 static uint32_t xdkReadLE32(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+// Decodes and queues chunks until the ring is nearly full (at most maxChunks per call).
+// Looping streams rewind at the end; the final chunk of a one-shot carries END_OF_STREAM.
+static void xdkStreamFill(XdkSoundInstance* inst, int maxChunks) {
+    if (!inst->vorbis || !inst->pVoice || !inst->streamBuf) return;
+    XAUDIO2_VOICE_STATE st;
+    inst->pVoice->GetState(&st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+    uint32_t queued = st.BuffersQueued;
+    int ch = inst->channels;
+    while (queued < XDK_STREAM_BUFFERS - 1 && !inst->streamEnded && maxChunks-- > 0) {
+        short* buf = inst->streamBuf + (size_t)inst->streamNext * XDK_STREAM_CHUNK * ch;
+        int got = 0, rewinds = 0;
+        while (got < XDK_STREAM_CHUNK) {
+            int n = stb_vorbis_get_samples_short_interleaved(inst->vorbis, ch, buf + (size_t)got * ch,
+                                                             (XDK_STREAM_CHUNK - got) * ch);
+            if (n > 0) { got += n; continue; }
+            if (!inst->loop || rewinds++ > 0) break; // a second empty read: nothing left to play
+            stb_vorbis_seek_start(inst->vorbis);
+        }
+        XAUDIO2_BUFFER b;
+        memset(&b, 0, sizeof(b));
+        if (got < XDK_STREAM_CHUNK) inst->streamEnded = true;
+        if (got == 0) break; // the queue drains and the update pass retires the instance
+        b.AudioBytes = (UINT32)(got * ch * sizeof(short));
+        b.pAudioData = (BYTE*)buf;
+        if (inst->streamEnded) b.Flags = XAUDIO2_END_OF_STREAM;
+        if (FAILED(inst->pVoice->SubmitSourceBuffer(&b))) break;
+        inst->streamNext = (inst->streamNext + 1) % XDK_STREAM_BUFFERS;
+        queued++;
+    }
+}
+
+// Plays an OGG by streaming it (music): no multi-second decode on the game thread and
+// ~256 KB of PCM instead of tens of megabytes. `oggOwned` is freed with the instance.
+static int32_t xdkStartVorbisStream(XdkAudioSystem* xa, AudioSystem* audio, XdkSoundInstance* inst,
+                                    stb_vorbis* vorbis, uint8_t* oggOwned, int channels, int sampleRate,
+                                    int totalSamples, bool isStream, int32_t soundIndex) {
+    inst->vorbis = vorbis;
+    inst->oggOwned = oggOwned;
+    inst->sampleRate = (uint32_t)sampleRate;
+    inst->channels = (uint16_t)channels;
+    inst->pcmSize = (uint32_t)totalSamples * (uint32_t)channels * sizeof(short); // virtual: position math
+    inst->owner = xa;
+    inst->streamBuf = (short*)malloc((size_t)XDK_STREAM_BUFFERS * XDK_STREAM_CHUNK * channels * sizeof(short));
+    if (!inst->streamBuf) { destroyInstance(inst); return -1; }
+    WAVEFORMATEXTENSIBLE wfx;
+    memset(&wfx, 0, sizeof(wfx));
+    wfx.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    wfx.Format.nChannels = (WORD)channels;
+    wfx.Format.nSamplesPerSec = (DWORD)sampleRate;
+    wfx.Format.wBitsPerSample = 16;
+    wfx.Format.nBlockAlign = (WORD)(channels * 2);
+    wfx.Format.nAvgBytesPerSec = (DWORD)(sampleRate * channels * 2);
+    wfx.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+    wfx.Samples.wValidBitsPerSample = 16;
+    wfx.dwChannelMask = (channels == 1) ? SPEAKER_FRONT_CENTER : (SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT);
+    wfx.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+    IXAudio2* pXA = (IXAudio2*)xa->pXAudio2;
+    if (FAILED(pXA->CreateSourceVoice(&inst->pVoice, (WAVEFORMATEX*)&wfx, 0, XAUDIO2_MAX_FREQ_RATIO, NULL, NULL, NULL)) ||
+        !inst->pVoice) {
+        destroyInstance(inst);
+        return -1;
+    }
+    xdkStreamFill(inst, 3); // ~0.5 s up front; the update pass keeps it topped up
+    float groupGain = !isStream ? AudioSystem_soundGroupGain(audio, soundIndex) : 1.0f;
+    if (FAILED(inst->pVoice->SetVolume(inst->currentGain * xa->masterGain * groupGain)) ||
+        !xdkApplyInstancePitch(inst, inst->pitch) || FAILED(inst->pVoice->Start(0))) {
+        destroyInstance(inst);
+        return -1;
+    }
+    return inst->instanceId;
 }
 
 static int32_t xdkPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t priority, bool loop) {
@@ -575,6 +668,11 @@ static int32_t xdkPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prio
             if (freeOggData) free(oggData);
             destroyInstance(inst);
             return -1;
+        }
+        if (totalSamples > sampleRate * 8) { // music: stream it
+            logInfo("BS: OGG stream: ch=%d rate=%d samples=%d\n", channels, sampleRate, totalSamples);
+            return xdkStartVorbisStream(xa, audio, inst, vorbis, freeOggData ? oggData : NULL,
+                                        channels, sampleRate, totalSamples, isStream, soundIndex);
         }
         size_t pcmBytes = (size_t)totalSamples * (size_t)channels * sizeof(short);
         if (!xdkCanAllocatePcm(xa, pcmBytes)) {
@@ -960,7 +1058,31 @@ static float xdkGetTrackPosition(AudioSystem* audio, int32_t soundOrInstance) {
     return 0.0f;
 }
 
+static void xdkSeekStream(XdkSoundInstance* inst, float positionSeconds) {
+    uint32_t totalFrames = inst->pcmSize / ((uint32_t)inst->channels * sizeof(short));
+    if (totalFrames == 0 || !(positionSeconds >= 0.0f)) return;
+    double requested = (double)positionSeconds * (double)inst->sampleRate;
+    uint32_t offset = inst->loop ? (uint32_t)fmod(requested, (double)totalFrames)
+                                 : (requested >= (double)totalFrames ? totalFrames : (uint32_t)requested);
+    inst->pVoice->Stop(0);
+    inst->pVoice->FlushSourceBuffers();
+    XAUDIO2_VOICE_STATE st;
+    for (int i = 0; i < 100; i++) { // flushed buffers still belong to the voice until it lets go
+        inst->pVoice->GetState(&st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+        if (st.BuffersQueued == 0) break;
+        Sleep(1);
+    }
+    inst->pVoice->GetState(&st, 0);
+    inst->samplesPlayedAtSeek = st.SamplesPlayed;
+    inst->positionOffsetSamples = offset;
+    inst->streamEnded = offset >= totalFrames;
+    if (!inst->streamEnded) stb_vorbis_seek(inst->vorbis, offset);
+    xdkStreamFill(inst, 3);
+    if (!inst->paused) inst->pVoice->Start(0);
+}
+
 static void xdkSeekInstance(XdkSoundInstance* inst, float positionSeconds) {
+    if (inst && inst->vorbis && inst->pVoice && inst->channels) { xdkSeekStream(inst, positionSeconds); return; }
     if (!inst || !inst->pVoice || !inst->pcmData || inst->sampleRate == 0 ||
         inst->channels == 0 || !(positionSeconds >= 0.0f) || positionSeconds > FLT_MAX) return;
 

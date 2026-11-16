@@ -982,6 +982,29 @@ static void d3d9Destroy(Renderer* renderer) {
     free(dr);
 }
 
+// First frame of a room: queue the texture pages of every sprite its instances use, so
+// the loader threads decode them in parallel instead of one by one as each first draws.
+static void d3d9PrefetchRoom(D3D9Renderer* dr, Runner* runner) {
+    DataWin* dw = dr->base.dataWin;
+    if (!dw || !dr->loader) return;
+    int queued = 0;
+    for (ptrdiff_t i = 0; i < arrlen(runner->instances) && queued < 24; i++) {
+        Instance* inst = runner->instances[i];
+        if (!inst || inst->spriteIndex < 0 || (uint32_t)inst->spriteIndex >= dw->sprt.count) continue;
+        Sprite* sp = &dw->sprt.sprites[inst->spriteIndex];
+        for (uint32_t f = 0; f < sp->textureCount && queued < 24; f++) {
+            int32_t t = sp->tpagIndices ? sp->tpagIndices[f] : -1;
+            if (t < 0 || (uint32_t)t >= dw->tpag.count) continue;
+            int32_t page = dw->tpag.items[t].texturePageId;
+            if (page < 0 || (uint32_t)page >= dr->originalTexturePageCount ||
+                dr->textures[page] || dr->pageFailed[page]) continue;
+            d3d9PageEx(dr, page, false); // queues it; marks it used so it is not evicted at once
+            queued++;
+        }
+    }
+    if (queued) logInfo("D3D9: room start, prefetching %d texture pages\n", queued);
+}
+
 static void d3d9BeginFrame(Renderer* renderer, int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH) {
     D3D9Renderer* dr = (D3D9Renderer*)renderer;
     IDirect3DDevice9* dev = Dev(dr);
@@ -1000,6 +1023,10 @@ static void d3d9BeginFrame(Renderer* renderer, int32_t gameW, int32_t gameH, int
     }
     dr->guiActive = false;
     dr->frameCounter++;
+    if (renderer->runner && renderer->runner->currentRoom != dr->prefetchedRoom) {
+        dr->prefetchedRoom = renderer->runner->currentRoom;
+        d3d9PrefetchRoom(dr, renderer->runner);
+    }
     d3d9ResetToGameArea(dr);
 
     // Debug: print once
