@@ -456,6 +456,12 @@ typedef struct {
     uint8_t** out;   // decoded page in upload format
     int32_t* outW;
     int32_t* outH;
+    // Texture locked by the main thread at request time; the worker writes the page
+    // straight into it so the main thread only unlocks it (no 16 MB copy per page).
+    void** destTex;      // IDirect3DTexture9*
+    uint8_t** destBits;
+    uint32_t* destPitch;
+    uint8_t* inTexture;  // READY page already written into destTex
 } D3D9Loader;
 
 // Turns 0xAARRGGBB words into DXT5 blocks (w*h bytes); NULL if it cannot.
@@ -679,7 +685,10 @@ static DWORD WINAPI d3d9LoaderThread(LPVOID arg) {
         if (prefetch && (!cctx || d3d9CacheExists(L, page))) continue;
 
         int w = 0, h = 0;
+        // Timing per page goes to the log: where loading time goes on real hardware.
+        DWORD t0 = GetTickCount();
         uint8_t* data = dctx ? d3d9CacheRead(L, dctx, page, &w, &h) : NULL;
+        bool fromCache = data != NULL;
         if (!data) {
             uint32_t size = 0;
             uint8_t* blob = d3d9ReadBlobAsync(L, file, page, &size);
@@ -687,12 +696,29 @@ static DWORD WINAPI d3d9LoaderThread(LPVOID arg) {
             free(blob);
             if (data && cctx && !d3d9CacheExists(L, page)) d3d9CacheWrite(L, cctx, page, data, w, h);
         }
+        if (!prefetch)
+            logInfo("D3D9: page %u %s in %u ms\n", page, fromCache ? "from cache" : "decoded", (unsigned)(GetTickCount() - t0));
         if (prefetch) { free(data); continue; }
         if (data && dxt) {
             uint8_t* blocks = d3d9ToDxt(data, w, h);
             if (blocks) { free(data); data = blocks; w = -w; }
         }
         EnterCriticalSection(&L->lock);
+        uint8_t* bits = L->destBits[page];
+        uint32_t pitch = L->destPitch[page];
+        int32_t wantW = L->outW[page], wantH = L->outH[page]; // size the texture was made for
+        LeaveCriticalSection(&L->lock);
+        bool written = false;
+        if (data && bits && w == wantW && h == wantH) {
+            for (int y = 0; y < h; y++)
+                memcpy(bits + (size_t)y * pitch, data + (size_t)y * w * 4, (size_t)w * 4);
+            free(data);
+            data = NULL;
+            written = true;
+        }
+        EnterCriticalSection(&L->lock);
+        L->inTexture[page] = written;
+        if (written) { L->state[page] = D3D9_PAGE_READY; LeaveCriticalSection(&L->lock); continue; }
         L->out[page] = data;
         L->outW[page] = w;
         L->outH[page] = h;
@@ -771,8 +797,13 @@ static void d3d9LoaderStart(D3D9Renderer* dr, DataWin* dw) {
     L->out = (uint8_t**)calloc(n, sizeof(uint8_t*));
     L->outW = (int32_t*)calloc(n, sizeof(int32_t));
     L->outH = (int32_t*)calloc(n, sizeof(int32_t));
+    L->destTex = (void**)calloc(n, sizeof(void*));
+    L->destBits = (uint8_t**)calloc(n, sizeof(uint8_t*));
+    L->destPitch = (uint32_t*)calloc(n, sizeof(uint32_t));
+    L->inTexture = (uint8_t*)calloc(n, 1);
     L->wake = CreateSemaphore(NULL, 0, (LONG)L->cap + D3D9_LOADER_THREADS, NULL);
-    if (!L->queue || !L->state || !L->dxt || !L->out || !L->outW || !L->outH || !L->wake) {
+    if (!L->queue || !L->state || !L->dxt || !L->out || !L->outW || !L->outH || !L->wake ||
+        !L->destTex || !L->destBits || !L->destPitch || !L->inTexture) {
         logWarn("%s", "D3D9: texture loader unavailable, decoding on the main thread\n");
         if (L->wake) CloseHandle(L->wake);
         free(L->queue); free(L->state); free(L->dxt); free(L->out); free(L->outW); free(L->outH); free(L);
@@ -806,11 +837,27 @@ static void d3d9LoaderStop(D3D9Renderer* dr) {
         WaitForSingleObject(L->threads[k], INFINITE);
         CloseHandle(L->threads[k]);
     }
-    for (uint32_t i = 0; i < L->cap / 2; i++) free(L->out[i]);
+    for (uint32_t i = 0; i < L->cap / 2; i++) {
+        free(L->out[i]);
+        if (L->destTex[i]) { // still locked for a worker that has stopped
+            ((IDirect3DTexture9*)L->destTex[i])->UnlockRect(0);
+            ((IDirect3DTexture9*)L->destTex[i])->Release();
+        }
+    }
+    free(L->destTex); free(L->destBits); free(L->destPitch); free(L->inTexture);
     CloseHandle(L->wake);
     DeleteCriticalSection(&L->lock);
     free(L->queue); free(L->state); free(L->dxt); free(L->out); free(L->outW); free(L->outH); free(L);
     dr->loader = NULL;
+}
+
+// The main-thread half of a load; logged when it costs a noticeable slice of a frame.
+static bool d3d9UploadTimed(D3D9Renderer* dr, uint32_t i, uint8_t* data, int w, int h) {
+    DWORD t0 = GetTickCount();
+    bool ok = d3d9UploadPage(dr, i, data, w, h);
+    DWORD ms = GetTickCount() - t0;
+    if (ms > 4) logInfo("D3D9: page %u upload took %u ms on the main thread\n", i, (unsigned)ms);
+    return ok;
 }
 
 // Queues the page (ahead of background work) and uploads it once decoded. With
@@ -821,8 +868,25 @@ static void d3d9LoaderRequest(D3D9Renderer* dr, uint32_t i, bool wait) {
     uint8_t st = L->state[i];
     if (st == D3D9_PAGE_IDLE) {
         LeaveCriticalSection(&L->lock);
-        bool dxt = d3d9WantDxt(dr, &dr->base.dataWin->txtr.textures[i]); // may evict pages: outside the lock
+        Texture* t = &dr->base.dataWin->txtr.textures[i];
+        bool dxt = d3d9WantDxt(dr, t); // may evict pages: outside the lock
+        IDirect3DTexture9* dest = NULL;
+        D3DLOCKED_RECT lr;
+        lr.pBits = NULL; lr.Pitch = 0;
+        if (!dxt && t->textureWidth > 0 && t->textureHeight > 0 &&
+            d3d9MakeRoom(dr, (uint32_t)t->textureWidth * (uint32_t)t->textureHeight * 4u, dr->maxTextureBytes) &&
+            SUCCEEDED(Dev(dr)->CreateTexture(t->textureWidth, t->textureHeight, 1, 0, D3DFMT_LIN_A8R8G8B8,
+                                             D3DPOOL_DEFAULT, &dest, NULL)) && dest &&
+            FAILED(dest->LockRect(0, &lr, NULL, 0))) {
+            dest->Release();
+            dest = NULL;
+        }
         EnterCriticalSection(&L->lock);
+        L->destTex[i] = dest;
+        L->destBits[i] = dest ? (uint8_t*)lr.pBits : NULL;
+        L->destPitch[i] = dest ? (uint32_t)lr.Pitch : 0;
+        L->outW[i] = t->textureWidth;
+        L->outH[i] = t->textureHeight;
         L->dxt[i] = dxt;
         L->state[i] = st = D3D9_PAGE_QUEUED;
         d3d9LoaderPush(L, i, true);
@@ -839,13 +903,32 @@ static void d3d9LoaderRequest(D3D9Renderer* dr, uint32_t i, bool wait) {
     EnterCriticalSection(&L->lock);
     uint8_t* data = L->out[i];
     int w = L->outW[i], h = L->outH[i];
+    IDirect3DTexture9* dest = (IDirect3DTexture9*)L->destTex[i];
+    bool inTexture = L->inTexture[i] != 0;
     L->out[i] = NULL;
+    L->destTex[i] = NULL;
+    L->destBits[i] = NULL;
+    L->inTexture[i] = 0;
     L->state[i] = D3D9_PAGE_IDLE;
     LeaveCriticalSection(&L->lock);
+    if (dest) {
+        dest->UnlockRect(0);
+        if (inTexture) { // already written by the worker: publish it
+            D3DSURFACE_DESC desc;
+            dest->GetLevelDesc(0, &desc);
+            dr->textures[i] = dest;
+            dr->textureWidths[i] = w;
+            dr->textureHeights[i] = h;
+            dr->pageBytes[i] = (uint32_t)w * (uint32_t)h * 4u;
+            dr->textureBytesAllocated += dr->pageBytes[i];
+            return;
+        }
+        dest->Release(); // size differed or decode failed: fall back to the copy below
+    }
     if (!data) {
         logWarn("BS: could not decode TXTR page %u\n", i);
         dr->pageFailed[i] = 1;
-    } else if (!d3d9UploadPage(dr, i, data, w, h)) {
+    } else if (!d3d9UploadTimed(dr, i, data, w, h)) {
         dr->pageFailed[i] = 2; // no room right now: retried shortly (d3d9PageEx)
     }
     free(data);
