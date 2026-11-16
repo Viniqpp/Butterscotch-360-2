@@ -399,6 +399,25 @@ static void xdkStepGuarded(Runner* runner) {
     }
 }
 
+// Test aid, CONFIG.JSN "warpRoom": "<room name>", "warpStep": N: at game step N the game
+// goes to that room with its own room_goto (after a save was loaded through INPUT.TXT).
+static char g_warpRoom[64];
+static uint32_t g_warpStep;
+
+static void xdkMaybeWarp(VMContext* vm) {
+    if (!g_warpRoom[0] || g_scriptStep != g_warpStep) return;
+    DataWin* dw = vm->dataWin;
+    for (uint32_t i = 0; i < dw->room.count; i++) {
+        if (!dw->room.rooms[i].name || strcmp(dw->room.rooms[i].name, g_warpRoom)) continue;
+        BuiltinFunc roomGoto = VM_findBuiltin(vm, "room_goto");
+        RValue arg = RValue_makeReal((GMLReal)i);
+        if (roomGoto) roomGoto(vm, &arg, 1);
+        xdkLog("BS: warp to %s (room %u) at step %u\n", g_warpRoom, i, g_scriptStep);
+        return;
+    }
+    xdkLog("BS: warp room %s not found\n", g_warpRoom);
+}
+
 static WORD xdkScriptedButtons(uint32_t step) {
     WORD mask = 0;
     for (int i = 0; i < g_inputScriptCount; i++)
@@ -639,6 +658,12 @@ VOID __cdecl main() {
         JsonValue* compress = JsonReader_getJsonValueByKey(configRoot, "compressTextures");
         if (compress && JsonReader_isBool(compress))
             ((D3D9Renderer*)renderer)->compressTextures = JsonReader_getBool(compress);
+        JsonValue* warp = JsonReader_getJsonValueByKey(configRoot, "warpRoom");
+        JsonValue* warpStep = JsonReader_getJsonValueByKey(configRoot, "warpStep");
+        if (warp && JsonReader_getString(warp) && warpStep && JsonReader_isNumber(warpStep)) {
+            strncpy(g_warpRoom, JsonReader_getString(warp), sizeof(g_warpRoom) - 1);
+            g_warpStep = (uint32_t)JsonReader_getDouble(warpStep);
+        }
         JsonValue* heap = JsonReader_getJsonValueByKey(configRoot, "heapCheck");
         if (heap && JsonReader_isBool(heap)) g_heapCheck = JsonReader_getBool(heap);
         JsonValue* heapRoom = JsonReader_getJsonValueByKey(configRoot, "heapCheckRoom");
@@ -846,6 +871,7 @@ VOID __cdecl main() {
         while (accumulator >= targetFrameTime && !runner->shouldExit) {
             if (gameFramesRan > 0) RunnerKeyboard_beginFrame(runner->keyboard);
             g_scriptStep++;
+            xdkMaybeWarp(vm);
             updateNativeGamepad(runner, &state.Gamepad, controllerConnected);
             // delta_time (microseconds): fixed step, so time-driven code (e.g. Deltarune
             // Ch5's music-synced pillars/lyrics) advances in step with the game.

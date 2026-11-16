@@ -2599,6 +2599,8 @@ static IDirect3DTexture9* d3d9SurfaceResolved(D3D9Renderer* dr, int32_t id, D3D9
 }
 
 static bool d3d9SurfaceGetPixels(Renderer* r, int32_t id, uint8_t* rgba) {
+    static int logged = 0;
+    if (logged++ < 3) logInfo("D3D9: surface %d pixels read\n", id);
     D3D9Renderer* dr = (D3D9Renderer*)r;
     D3D9Surface* s = NULL;
     IDirect3DTexture9* tex = d3d9SurfaceResolved(dr, id, &s);
@@ -2621,6 +2623,8 @@ static bool d3d9SurfaceGetPixels(Renderer* r, int32_t id, uint8_t* rgba) {
 }
 
 static bool d3d9SurfaceSetPixels(Renderer* r, int32_t id, const uint8_t* rgba) {
+    static int logged = 0;
+    if (logged++ < 3) logInfo("D3D9: surface %d pixels write\n", id);
     D3D9Renderer* dr = (D3D9Renderer*)r;
     D3D9Surface* s = NULL;
     IDirect3DTexture9* tex = d3d9SurfaceResolved(dr, id, &s);
