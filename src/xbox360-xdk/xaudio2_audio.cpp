@@ -387,6 +387,38 @@ static int32_t xdkStartVorbisStream(XdkAudioSystem* xa, AudioSystem* audio, XdkS
     return inst->instanceId;
 }
 
+// Decoded sound effects, kept so a sound is decoded once instead of on every play
+// (Deltarune plays its text blip on every letter). Each play gets its own copy.
+struct XdkPcmCacheEntry { int32_t sound; short* pcm; uint32_t bytes; int channels, rate, samples; };
+static XdkPcmCacheEntry g_pcmCache[64];
+static uint32_t g_pcmCacheBytes, g_pcmCacheNext;
+#define XDK_PCM_CACHE_BUDGET (24u * 1024u * 1024u)
+
+static XdkPcmCacheEntry* xdkPcmCacheFind(int32_t sound) {
+    for (int i = 0; i < 64; i++) if (g_pcmCache[i].pcm && g_pcmCache[i].sound == sound) return &g_pcmCache[i];
+    return NULL;
+}
+
+static void xdkPcmCacheAdd(int32_t sound, const short* pcm, int channels, int rate, int samples) {
+    uint32_t bytes = (uint32_t)samples * (uint32_t)channels * sizeof(short);
+    if (bytes == 0 || bytes > XDK_PCM_CACHE_BUDGET / 8) return; // only effects, not long sounds
+    // Round-robin eviction until it fits.
+    for (int guard = 0; guard < 64 && (g_pcmCacheBytes + bytes > XDK_PCM_CACHE_BUDGET || g_pcmCache[g_pcmCacheNext].pcm); guard++) {
+        XdkPcmCacheEntry& old = g_pcmCache[g_pcmCacheNext];
+        if (old.pcm) { g_pcmCacheBytes -= old.bytes; free(old.pcm); old.pcm = NULL; }
+        if (g_pcmCacheBytes + bytes <= XDK_PCM_CACHE_BUDGET) break;
+        g_pcmCacheNext = (g_pcmCacheNext + 1) % 64;
+    }
+    XdkPcmCacheEntry& e = g_pcmCache[g_pcmCacheNext];
+    if (e.pcm || g_pcmCacheBytes + bytes > XDK_PCM_CACHE_BUDGET) return;
+    e.pcm = (short*)malloc(bytes);
+    if (!e.pcm) return;
+    memcpy(e.pcm, pcm, bytes);
+    e.sound = sound; e.bytes = bytes; e.channels = channels; e.rate = rate; e.samples = samples;
+    g_pcmCacheBytes += bytes;
+    g_pcmCacheNext = (g_pcmCacheNext + 1) % 64;
+}
+
 static int32_t xdkPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t priority, bool loop) {
     XdkAudioSystem* xa = (XdkAudioSystem*)audio;
     if (!xa->initialized) { logInfo("BS: audio not initialized\n"); return -1; }
@@ -559,7 +591,13 @@ static int32_t xdkPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prio
         return -1;
     }
 
-    if (oggSize >= 12 && memcmp(oggData, "RIFF", 4) == 0) {
+    XdkPcmCacheEntry* cached = !isStream ? xdkPcmCacheFind(soundIndex) : NULL;
+    if (cached && (pcm = (short*)malloc(cached->bytes)) != NULL) {
+        memcpy(pcm, cached->pcm, cached->bytes);
+        channels = cached->channels;
+        sampleRate = cached->rate;
+        sampleCount = cached->samples;
+    } else if (oggSize >= 12 && memcmp(oggData, "RIFF", 4) == 0) {
         uint32_t riffBytes = xdkReadLE32(oggData + 4);
         if (memcmp(oggData + 8, "WAVE", 4) != 0 || riffBytes < 4 ||
             riffBytes > (uint32_t)(oggSize - 8)) {
@@ -702,6 +740,7 @@ static int32_t xdkPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prio
     }
 
     if (freeOggData) free(oggData);
+    if (!cached && !isStream && pcm && sampleCount > 0) xdkPcmCacheAdd(soundIndex, pcm, channels, sampleRate, sampleCount);
 
     if (sampleCount <= 0 || !pcm || sampleRate <= 0 || channels <= 0 || channels > 2) {
         free(pcm);
