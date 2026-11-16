@@ -583,9 +583,10 @@ static bool d3d9LoadPage(D3D9Renderer* dr, uint32_t i) {
 
 // ---- Disk cache: { magic, w, h, packed size } + LZX(0xAARRGGBB words) ----
 
-static uint8_t* d3d9CacheRead(D3D9Loader* L, XMEMDECOMPRESSION_CONTEXT dctx, uint32_t page, int* w, int* h) {
+static uint8_t* d3d9CacheRead(D3D9Loader* L, XMEMDECOMPRESSION_CONTEXT dctx, uint32_t page, int* w, int* h,
+                              bool dxt = false) {
     char path[300];
-    sprintf(path, "%sp%u.bin", L->cacheDir, page);
+    sprintf(path, dxt ? "%sp%u.dxt" : "%sp%u.bin", L->cacheDir, page);
     HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) return NULL;
     DWORD hdr[4], got = 0;
@@ -594,7 +595,7 @@ static uint8_t* d3d9CacheRead(D3D9Loader* L, XMEMDECOMPRESSION_CONTEXT dctx, uin
         hdr[1] - 1u < 8192u && hdr[2] - 1u < 8192u && hdr[3] <= 64u * 1024u * 1024u &&
         (packed = (uint8_t*)malloc(hdr[3])) != NULL &&
         ReadFile(f, packed, hdr[3], &got, NULL) && got == hdr[3]) {
-        SIZE_T size = (SIZE_T)hdr[1] * hdr[2] * 4u;
+        SIZE_T size = (SIZE_T)hdr[1] * hdr[2] * (dxt ? 1u : 4u);
         data = (uint8_t*)malloc(size);
         SIZE_T outSize = size;
         if (data && (FAILED(XMemDecompress(dctx, data, &outSize, packed, hdr[3])) || outSize != size)) {
@@ -609,15 +610,15 @@ static uint8_t* d3d9CacheRead(D3D9Loader* L, XMEMDECOMPRESSION_CONTEXT dctx, uin
     return data;
 }
 
-static void d3d9CacheWrite(D3D9Loader* L, XMEMCOMPRESSION_CONTEXT cctx, uint32_t page,
+static void d3d9CacheWrite(D3D9Loader* L, XMEMCOMPRESSION_CONTEXT cctx, uint32_t page, bool dxt,
                            const uint8_t* data, int w, int h) {
-    SIZE_T size = (SIZE_T)w * h * 4u, packedSize = size + size / 8 + 4096; // LZX worst case grows a little
+    SIZE_T size = (SIZE_T)w * h * (dxt ? 1u : 4u), packedSize = size + size / 8 + 4096; // LZX worst case grows a little
     uint8_t* packed = (uint8_t*)malloc(packedSize);
     if (!packed) return;
     if (SUCCEEDED(XMemCompress(cctx, packed, &packedSize, data, size))) {
         char tmp[300], path[300];
-        sprintf(tmp, "%sp%u.tmp", L->cacheDir, page);
-        sprintf(path, "%sp%u.bin", L->cacheDir, page);
+        sprintf(tmp, dxt ? "%sp%u.dtm" : "%sp%u.tmp", L->cacheDir, page);
+        sprintf(path, dxt ? "%sp%u.dxt" : "%sp%u.bin", L->cacheDir, page);
         HANDLE f = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
         if (f != INVALID_HANDLE_VALUE) {
             DWORD hdr[4] = { D3D9_CACHE_MAGIC, (DWORD)w, (DWORD)h, (DWORD)packedSize }, put = 0, put2 = 0;
@@ -687,21 +688,29 @@ static DWORD WINAPI d3d9LoaderThread(LPVOID arg) {
         int w = 0, h = 0;
         // Timing per page goes to the log: where loading time goes on real hardware.
         DWORD t0 = GetTickCount();
-        uint8_t* data = dctx ? d3d9CacheRead(L, dctx, page, &w, &h) : NULL;
+        uint8_t* data = NULL;
+        if (dxt && !prefetch && dctx && (data = d3d9CacheRead(L, dctx, page, &w, &h, true)) != NULL)
+            w = -w; // ready-made DXT5 blocks: no decode, no recompression
+        if (!data && dctx) data = d3d9CacheRead(L, dctx, page, &w, &h);
         bool fromCache = data != NULL;
         if (!data) {
             uint32_t size = 0;
             uint8_t* blob = d3d9ReadBlobAsync(L, file, page, &size);
             if (blob) data = d3d9DecodePage(blob, size, L->qoiTitle, &w, &h);
             free(blob);
-            if (data && cctx && !d3d9CacheExists(L, page)) d3d9CacheWrite(L, cctx, page, data, w, h);
+            if (data && cctx && !d3d9CacheExists(L, page)) d3d9CacheWrite(L, cctx, page, false, data, w, h);
         }
         if (!prefetch)
             logInfo("D3D9: page %u %s in %u ms\n", page, fromCache ? "from cache" : "decoded", (unsigned)(GetTickCount() - t0));
         if (prefetch) { free(data); continue; }
-        if (data && dxt) {
+        if (data && dxt && w > 0) { // w < 0: already DXT5 from the cache
             uint8_t* blocks = d3d9ToDxt(data, w, h);
-            if (blocks) { free(data); data = blocks; w = -w; }
+            if (blocks) {
+                free(data);
+                data = blocks;
+                if (cctx) d3d9CacheWrite(L, cctx, page, true, blocks, w, h); // next fast load reads it as-is
+                w = -w;
+            }
         }
         EnterCriticalSection(&L->lock);
         uint8_t* bits = L->destBits[page];
@@ -3061,4 +3070,21 @@ void D3D9Renderer_setTexRepeat(Renderer* r, bool repeat) {
 
 bool D3D9Renderer_getTexRepeat(Renderer* r) {
     return ((D3D9Renderer*)r)->texRepeat;
+}
+
+// Fast load: requests every data.win page (uploading those the workers finished) and
+// returns how many are still on their way; *total is the number of pages considered.
+// Stops counting once the budget is nearly full, since further pages would only evict.
+int D3D9Renderer_preloadStep(Renderer* r, int* total) {
+    D3D9Renderer* dr = (D3D9Renderer*)r;
+    int pending = 0, considered = 0;
+    for (uint32_t p = 0; p < dr->originalTexturePageCount; p++) {
+        if (dr->textureBytesAllocated > dr->maxTextureBytes / 10 * 9) break;
+        considered++;
+        if (dr->textures[p] || dr->pageFailed[p]) continue;
+        d3d9PageEx(dr, (int32_t)p, false);
+        if (!dr->textures[p] && !dr->pageFailed[p]) pending++;
+    }
+    *total = considered;
+    return pending;
 }

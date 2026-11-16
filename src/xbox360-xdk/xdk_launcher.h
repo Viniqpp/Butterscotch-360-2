@@ -7,4 +7,7 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize);
 // Loading screen on its own thread while a data.win is parsed; hide before the renderer
 // takes the device (both are no-ops when it could not start).
 void XdkLauncher_showLoading(void* device);
-void XdkLauncher_hideLoading();
+void XdkLauncher_hideLoading();      // stops the thread; the screen stays drawable
+void XdkLauncher_drawLoadingFrame(float progress); // main thread, progress 0..1
+void XdkLauncher_endLoading();       // frees the loading screen
+bool XdkLauncher_fastLoadEnabled();  // launcher setting: compress and preload textures

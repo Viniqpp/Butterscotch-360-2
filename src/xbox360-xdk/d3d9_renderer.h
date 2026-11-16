@@ -101,6 +101,7 @@ typedef struct {
 Renderer* D3D9Renderer_create(void* pd3dDevice);
 void D3D9Renderer_setTexRepeat(Renderer* r, bool repeat);
 bool D3D9Renderer_getTexRepeat(Renderer* r);
+int D3D9Renderer_preloadStep(Renderer* r, int* total);
 
 // Folder holding the precompiled <name>.xps shaders: "shaders\" next to data.win.
 extern char g_d3d9ShaderDir[256];

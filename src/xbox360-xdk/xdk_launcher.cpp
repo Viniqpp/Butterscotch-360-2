@@ -324,6 +324,25 @@ Cover* coverFor(const char* key) {
     return NULL;
 }
 
+// ---- settings ----------------------------------------------------------------------
+// game:\launcher\settings.jsn: { "fastLoad": true } compresses and preloads every texture.
+bool readFastLoad() {
+    FILE* f = fopen("game:\\launcher\\settings.jsn", "rb");
+    if (!f) return false;
+    char buf[256] = "";
+    fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    const char* key = strstr(buf, "\"fastLoad\"");
+    return key && strstr(key, "true") != NULL;
+}
+
+void writeFastLoad(bool on) {
+    FILE* f = fopen("game:\\launcher\\settings.jsn", "wb");
+    if (!f) return;
+    fputs(on ? "{ \"fastLoad\": true }\n" : "{ \"fastLoad\": false }\n", f);
+    fclose(f);
+}
+
 // ---- input -------------------------------------------------------------------------
 WORD g_prevButtons;
 uint32_t g_frame;
@@ -397,6 +416,7 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
     int selected[3] = { 0, 0, 0 };
     float scroll = 0.0f, tabSlide = 0.0f;
     bool chosen = false;
+    bool fastLoad = readFastLoad();
     g_prevButtons = 0xFFFF; // ignore buttons still held from the dashboard
     for (;;) {
         WORD edge = pressed();
@@ -405,6 +425,7 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
         if (edge & XINPUT_GAMEPAD_LEFT_SHOULDER) { section = (section + 2) % 3; tabSlide = -1.0f; }
         if ((edge & XINPUT_GAMEPAD_DPAD_RIGHT) && selected[section] + 1 < g_sections[section].count) selected[section]++;
         if ((edge & XINPUT_GAMEPAD_DPAD_LEFT) && selected[section] > 0) selected[section]--;
+        if (edge & XINPUT_GAMEPAD_Y) { fastLoad = !fastLoad; writeFastLoad(fastLoad); }
         if ((edge & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START)) && sec.count > 0) {
             _snprintf(outPath, outSize - 1, "%s", g_sections[section].entries[selected[section]].path);
             outPath[outSize - 1] = 0;
@@ -457,6 +478,10 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
             text(cur.entries[e].label, labelX, top + tileH - 38.0f, 3.0f, 1, 1, 1, 1);
         }
         text("(A) PLAY    (LB/RB) SECTION    (LEFT/RIGHT) MOVE", 56.0f, g_screenH - 60.0f, 2.0f, 1, 1, 1, 0.55f);
+        // Fast load: every texture compressed (DXT) and preloaded behind the loading screen.
+        const char* fl = fastLoad ? "(Y) FAST LOAD: ON" : "(Y) FAST LOAD: OFF";
+        text(fl, g_screenW - 56.0f - textWidth(fl, 2.0f), g_screenH - 60.0f, 2.0f, fastLoad ? 1.0f : 1.0f,
+             fastLoad ? 1.0f : 1.0f, fastLoad ? 0.0f : 1.0f, fastLoad ? 1.0f : 0.55f);
         endFrame();
     }
     shutdown();
@@ -508,6 +533,8 @@ void XdkLauncher_showLoading(void* device) {
     if (!g_loadingThread) { g_loadingRun = false; g_dev->AcquireThreadOwnership(); shutdown(); }
 }
 
+static float g_loadingShown;
+
 void XdkLauncher_hideLoading() {
     if (!g_loadingThread) return;
     g_loadingRun = false;
@@ -515,5 +542,29 @@ void XdkLauncher_hideLoading() {
     CloseHandle(g_loadingThread);
     g_loadingThread = NULL;
     g_dev->AcquireThreadOwnership();
-    shutdown();
+    g_loadingShown = 0.5f; // the parse is behind us: a preload continues from the middle
+}
+
+// One loading-screen frame on the calling thread (which owns the device), e.g. while
+// textures preload. progress is 0..1 for the remaining preload work.
+void XdkLauncher_drawLoadingFrame(float progress) {
+    if (!g_vs || !g_dev) return;
+    float target = 0.5f + 0.5f * progress;
+    g_loadingShown += (target - g_loadingShown) * 0.2f;
+    float t = GetTickCount() / 1000.0f;
+    beginFrame(0.267f, 0.267f, 0.267f);
+    background(t, 0.55f);
+    float brandH = 54.0f, sc = 4.0f;
+    brand(g_screenH - 8.0f - 18.0f - brandH, brandH);
+    text("LOADING...", g_screenW - 28.0f - textWidth("LOADING...", sc), g_screenH - 8.0f - 18.0f - brandH * 0.5f - 4.0f * sc, sc, 1, 1, 1, 1);
+    waveBar(g_loadingShown, t);
+    endFrame();
+}
+
+void XdkLauncher_endLoading() {
+    if (g_vs) shutdown();
+}
+
+bool XdkLauncher_fastLoadEnabled() {
+    return readFastLoad();
 }

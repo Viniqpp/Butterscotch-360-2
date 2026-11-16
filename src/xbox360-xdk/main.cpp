@@ -632,6 +632,9 @@ VOID __cdecl main() {
     XdkLauncher_hideLoading(); // the renderer takes the device back
     xdkLog("BS: creating renderer\n");
     Renderer* renderer = D3D9Renderer_create(pd3dDevice);
+    // Launcher "fast load": every page DXT-compressed and preloaded before the first frame.
+    bool fastLoad = XdkLauncher_fastLoadEnabled();
+    if (renderer && fastLoad) ((D3D9Renderer*)renderer)->compressTextures = true;
     if (renderer && configRoot) { // CONFIG.JSN: "compressTextures": true compresses every page
         JsonValue* compress = JsonReader_getJsonValueByKey(configRoot, "compressTextures");
         if (compress && JsonReader_isBool(compress))
@@ -688,6 +691,15 @@ VOID __cdecl main() {
         shutdownXdk(NULL, vm, renderer, xdkAudio, dataWin, xdkFs, configRoot, pd3dDevice, pD3D);
         return;
     }
+    if (fastLoad) { // the loading screen stays up while every page loads (capped at 3 minutes)
+        DWORD start = GetTickCount();
+        int total = 0, pending;
+        while ((pending = D3D9Renderer_preloadStep(renderer, &total)) > 0 && GetTickCount() - start < 180000)
+        { g_loopTick++; XdkLauncher_drawLoadingFrame(total ? 1.0f - (float)pending / (float)total : 0.0f); }
+        xdkLog("BS: fast load: %d pages preloaded in %u ms (%u MB)\n", total, (unsigned)(GetTickCount() - start),
+               ((D3D9Renderer*)renderer)->textureBytesAllocated >> 20);
+    }
+    XdkLauncher_endLoading();
     // parameter_count()/parameter_string(): argv[0] like the PC runner, then any
     // game_change arguments (Deltarune chapters check "launcher", "returning_N").
     arrput(runner->gameArgs, _strdup(dataWinPath));
