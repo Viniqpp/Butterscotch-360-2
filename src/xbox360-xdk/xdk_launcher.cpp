@@ -299,7 +299,8 @@ void shineQuad(IDirect3DTexture9* tex, float x, float y, float w, float h, float
 // times mirrored about the centre, each layer zooming out and fading; a new layer every 20
 // frames (30 fps), the newest behind. The 320x240 original is stretched to 16:9.
 void depthBackground(float t, float fade) {
-    float frame = t * 30.0f, cx = g_screenW * 0.5f, cy = g_screenH * 0.5f;
+    float frame = t * 18.0f, cx = g_screenW * 0.5f, cy = g_screenH * 0.5f; // 60% of the original 30 fps pace
+    fade *= 0.65f; // darker than the original, so the launcher reads on top of it
     float sx = g_screenW / 320.0f, sy = g_screenH / 240.0f;
     int newest = (int)(frame / 20.0f);
     for (int n = newest; n > newest - 9 && n >= 0; n--) { // newest first: drawn behind
