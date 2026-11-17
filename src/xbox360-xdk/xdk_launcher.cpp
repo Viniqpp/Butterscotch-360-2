@@ -52,8 +52,13 @@ int g_uiFontW, g_uiFontH;
 IXAudio2* g_xa;
 IXAudio2MasteringVoice* g_master;
 struct Sfx { BYTE* pcm; UINT32 bytes; IXAudio2SourceVoice* voice; };
-Sfx g_sfx[3]; // move, select, back
-enum { SFX_MOVE, SFX_SELECT, SFX_BACK };
+Sfx g_sfx[4]; // move, select, back, intro video audio
+enum { SFX_MOVE, SFX_SELECT, SFX_BACK, SFX_INTRO };
+IDirect3DTexture9* g_loadingTex; // launcher\loading.png: the loading screens' image
+// covers\<key>_anim.png + .txt: a frame sheet looping in the tile while it is selected.
+struct Anim { IDirect3DTexture9* tex; int frames, w, h, ms; char key[64]; };
+Anim g_anims[8];
+int g_animCount;
 bool g_bgCovers = true; // loading screens: sliding cover art when there is any
 
 struct Entry { char label[48]; char path[260]; char coverKey[64]; };
@@ -194,7 +199,10 @@ void shutdown() {
     releaseTex(g_white); releaseTex(g_font); releaseTex(g_vignette); releaseTex(g_icon); releaseTex(g_wordmark);
     releaseTex(g_depth); releaseTex(g_uiFont);
     if (g_psShine) { g_psShine->Release(); g_psShine = NULL; }
-    for (int i = 0; i < 3; i++) {
+    releaseTex(g_loadingTex);
+    for (int i = 0; i < g_animCount; i++) releaseTex(g_anims[i].tex);
+    g_animCount = 0;
+    for (int i = 0; i < 4; i++) {
         if (g_sfx[i].voice) { g_sfx[i].voice->DestroyVoice(); g_sfx[i].voice = NULL; }
         free(g_sfx[i].pcm);
         g_sfx[i].pcm = NULL;
@@ -333,6 +341,12 @@ void depthBackground(float t, float fade) {
 
 // Cover art drifting sideways across the background, darkened, with the vignette on top.
 void background(float t, float dim) {
+    if (g_bgCovers && g_loadingTex) {
+        float z = 1.03f + 0.03f * sinf(t * 0.15f), w = g_screenW * z, h = g_screenH * z;
+        quad(g_loadingTex, (g_screenW - w) * 0.5f, (g_screenH - h) * 0.5f, w, h, 0, 0, 1, 1, dim, dim, dim, 1);
+        quad(g_vignette, 0, 0, g_screenW, g_screenH, 0, 0, 1, 1, 1, 1, 1, 1);
+        return;
+    }
     if (g_depth && !(g_bgCovers && g_coverCount > 0)) {
         depthBackground(t, dim / 0.55f > 1.0f ? 1.0f : dim / 0.55f);
         quad(g_vignette, 0, 0, g_screenW, g_screenH, 0, 0, 1, 1, 1, 1, 1, 1);
@@ -517,8 +531,88 @@ void playSfx(int slot) {
     sx.voice->Start();
 }
 
-// Startup video (launcher\intro.wmv, WMV9 as the 360's XMV player expects), else a note.
+// launcher\intro\NNNN.jpg + intro.wav + intro.txt ("frames fps"): decoded frame by frame
+// into two alternating textures (one is never written while the GPU may still read it),
+// timed by the clock, with the audio started alongside.
+bool playIntroFrames() {
+    FILE* f = fopen("game:\\launcher\\intro.txt", "rb");
+    if (!f) return false;
+    int count = 0;
+    float fps = 0;
+    bool ok = fscanf(f, "%d %f", &count, &fps) == 2 && count > 0 && count < 20000 && fps > 0;
+    fclose(f);
+    if (!ok) return false;
+    unsigned char** jpg = (unsigned char**)calloc(count, sizeof(unsigned char*));
+    int* jpgSize = (int*)calloc(count, sizeof(int));
+    if (!jpg || !jpgSize) { free(jpg); free(jpgSize); return false; }
+    for (int i = 0; i < count; i++) { // a few MB: read up front so playback never waits on the disk
+        char path[64];
+        _snprintf(path, sizeof(path), "game:\\launcher\\intro\\%04d.jpg", i + 1);
+        FILE* jf = fopen(path, "rb");
+        if (!jf) continue;
+        fseek(jf, 0, SEEK_END);
+        jpgSize[i] = (int)ftell(jf);
+        fseek(jf, 0, SEEK_SET);
+        jpg[i] = (unsigned char*)malloc(jpgSize[i]);
+        if (jpg[i] && fread(jpg[i], 1, jpgSize[i], jf) != (size_t)jpgSize[i]) { free(jpg[i]); jpg[i] = NULL; }
+        fclose(jf);
+    }
+    IDirect3DTexture9* tex[2] = { NULL, NULL };
+    int texW = 0, texH = 0, shown = -1, slot = 0;
+    loadSfx(SFX_INTRO, "game:\\launcher\\intro.wav");
+    DWORD start = GetTickCount();
+    playSfx(SFX_INTRO);
+    for (;;) {
+        float e = (GetTickCount() - start) / 1000.0f;
+        int frame = (int)(e * fps);
+        if (frame >= count) break;
+        if (frame != shown && jpg[frame]) {
+            int w, h, n;
+            unsigned char* rgba = stbi_load_from_memory(jpg[frame], jpgSize[frame], &w, &h, &n, 4);
+            if (rgba) {
+                slot ^= 1;
+                if (!tex[slot] || w != texW || h != texH) {
+                    if (tex[slot]) { g_dev->BlockUntilIdle(); tex[slot]->Release(); }
+                    tex[slot] = makeTexture(rgba, w, h);
+                    texW = w; texH = h;
+                } else {
+                    D3DLOCKED_RECT lr;
+                    if (SUCCEEDED(tex[slot]->LockRect(0, &lr, NULL, 0))) {
+                        for (int y = 0; y < h; y++) {
+                            DWORD* row = (DWORD*)((unsigned char*)lr.pBits + (size_t)y * lr.Pitch);
+                            const unsigned char* sp = rgba + (size_t)y * w * 4;
+                            for (int x = 0; x < w; x++, sp += 4) row[x] = D3DCOLOR_ARGB(255, sp[0], sp[1], sp[2]);
+                        }
+                        tex[slot]->UnlockRect(0);
+                    }
+                }
+                stbi_image_free(rgba);
+                shown = frame;
+            }
+        }
+        beginFrame(0, 0, 0);
+        if (tex[slot]) { // fit 16:9 inside the screen
+            float sc = g_screenW / texW < g_screenH / texH ? g_screenW / texW : g_screenH / texH;
+            float w = texW * sc, h = texH * sc;
+            quad(tex[slot], (g_screenW - w) * 0.5f, (g_screenH - h) * 0.5f, w, h, 0, 0, 1, 1, 1, 1, 1, 1);
+        }
+        float total = count / fps;
+        blackout(1.0f - e / 0.25f);                  // fade in
+        blackout(1.0f - (total - e) / 0.35f);        // fade out
+        endFrame();
+    }
+    g_dev->BlockUntilIdle();
+    for (int i = 0; i < 2; i++) if (tex[i]) tex[i]->Release();
+    for (int i = 0; i < count; i++) free(jpg[i]);
+    free(jpg);
+    free(jpgSize);
+    return true;
+}
+
+// Startup video: the frame player above, else launcher\intro.wmv (WMV9, the 360's XMV
+// player), else a note.
 void playIntroVideo() {
+    if (playIntroFrames()) return;
     if (GetFileAttributesA("game:\\launcher\\intro.wmv") != INVALID_FILE_ATTRIBUTES && g_xa) {
         XMEDIA_XMV_CREATE_PARAMETERS params;
         ZeroMemory(&params, sizeof(params));
@@ -557,7 +651,7 @@ void addEntry(Section& s, const char* label, const char* path, const char* cover
 
 void scanGames() {
     char path[260];
-    if (exists("game:\\games\\Deltarune\\data.win")) addEntry(g_sections[0], "CHAPTER SELECT", "game:\\games\\Deltarune\\data.win", "deltarune");
+    if (exists("game:\\games\\Deltarune\\data.win")) addEntry(g_sections[0], "DELTARUNE", "game:\\games\\Deltarune\\data.win", "deltarune");
     // Deltarune's own chapter select handles the chapters; list them only without it.
     bool hasChapterSelect = g_sections[0].count > 0;
     for (int c = 1; c <= 9 && !hasChapterSelect; c++) {
@@ -590,6 +684,29 @@ void loadCover(const char* key) {
     if (!c.tex) return;
     _snprintf(c.key, sizeof(c.key) - 1, "%s", key);
     g_coverCount++;
+}
+
+void loadAnim(const char* key) {
+    if (g_animCount >= 8) return;
+    char path[260];
+    _snprintf(path, sizeof(path), "game:\\launcher\\covers\\%s_anim.txt", key);
+    FILE* f = fopen(path, "rb");
+    if (!f) return;
+    Anim& a = g_anims[g_animCount];
+    bool ok = fscanf(f, "%d %d %d %d", &a.frames, &a.w, &a.h, &a.ms) == 4 && a.frames > 0 && a.ms > 0;
+    fclose(f);
+    if (!ok) return;
+    int tw, th;
+    _snprintf(path, sizeof(path), "game:\\launcher\\covers\\%s_anim.png", key);
+    a.tex = loadPng(path, &tw, &th);
+    if (!a.tex) return;
+    _snprintf(a.key, sizeof(a.key) - 1, "%s", key);
+    g_animCount++;
+}
+
+Anim* animFor(const char* key) {
+    for (int i = 0; i < g_animCount; i++) if (!_stricmp(g_anims[i].key, key)) return &g_anims[i];
+    return NULL;
 }
 
 Cover* coverFor(const char* key) {
@@ -671,7 +788,11 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
     int done = 0;
     float shown = 0.0f, leaving = -1.0f;
     for (int step = 0; ; step++) {
-        if (step == 0) loadDepth(true); // decodes Chapter 1's page once, then cached
+        if (step == 0) { // the survey background (Chapter 1's page decoded once, then cached), the loading image
+            loadDepth(true);
+            int lw, lh;
+            g_loadingTex = loadPng("game:\\launcher\\loading.png", &lw, &lh);
+        }
         else if (step == 1) { /* logo and font loaded during the opening */ }
         else if (step == 2) scanGames();
         else if (step - 3 < 16) { // covers for whatever was found, then the general ones
@@ -679,7 +800,13 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
             int k = step - 3, n = 0;
             for (int s = 0; s < 3; s++)
                 for (int e = 0; e < g_sections[s].count; e++, n++)
-                    if (n == k) loadCover(g_sections[s].entries[e].coverKey);
+                    if (n == k) {
+                        char icon[80];
+                        _snprintf(icon, sizeof(icon), "%s_icon", g_sections[s].entries[e].coverKey);
+                        loadCover(g_sections[s].entries[e].coverKey);
+                        loadCover(icon);
+                        loadAnim(g_sections[s].entries[e].coverKey);
+                    }
             if (k < 2) loadCover(general[k]);
         }
         done = step + 1 < steps ? step + 1 : steps;
@@ -763,8 +890,22 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
             bool sel = e == selected[section];
             float top = 210.0f + RISE(2 + e); // tiles rise one after another
             Cover* c = coverFor(cur.entries[e].coverKey);
+            char iconKey[80];
+            _snprintf(iconKey, sizeof(iconKey), "%s_icon", cur.entries[e].coverKey);
+            Cover* icon = coverFor(iconKey);
+            Anim* anim = sel ? animFor(cur.entries[e].coverKey) : NULL;
             if (sel) rect(x - 6, top - 6, tileW + 12, tileH + 12, 1.0f, 1.0f, 0.0f, 1.0f); // Deltarune yellow
-            if (c) {
+            if (anim) { // selected: the key art loops, cropped to the square
+                int f = (int)(t * 1000.0f / anim->ms) % anim->frames;
+                float half = 0.5f * anim->h / (float)anim->w;
+                quad(anim->tex, x, top, tileW, tileH, 0.5f - half, f / (float)anim->frames, 0.5f + half,
+                     (f + 1) / (float)anim->frames, 1, 1, 1, 1);
+            } else if (icon) { // idle: the game's icon on its tile colour
+                const float* col = kTileColors[e % 4];
+                rect(x, top, tileW, tileH, col[0], col[1], col[2], 1);
+                float iw = tileW * 0.5f, ih = iw * icon->h / (float)icon->w;
+                quad(icon->tex, x + (tileW - iw) * 0.5f, top + (tileH - 52.0f - ih) * 0.5f, iw, ih, 0, 0, 1, 1, 1, 1, 1, 1);
+            } else if (c) {
                 float aspect = c->w / (float)c->h; // crop the cover to a square
                 float u0 = aspect > 1 ? 0.5f - 0.5f / aspect : 0, u1 = aspect > 1 ? 0.5f + 0.5f / aspect : 1;
                 float v0 = aspect < 1 ? 0.5f - 0.5f * aspect : 0, v1 = aspect < 1 ? 0.5f + 0.5f * aspect : 1;
@@ -831,6 +972,8 @@ void XdkLauncher_showLoading(void* device) {
     g_wordmark = loadPng("game:\\launcher\\wordmark.png", &g_wordW, &g_wordH);
     loadUiFont();
     loadDepth(false);
+    int lw, lh;
+    g_loadingTex = loadPng("game:\\launcher\\loading.png", &lw, &lh);
     loadCover("deltarune");
     loadCover("undertale");
     g_loadingRun = true;

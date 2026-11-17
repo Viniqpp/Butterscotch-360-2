@@ -119,6 +119,8 @@ if ($Package) {
     & python "$repo\tools\xdk\bake_launcher_font.py" "$dist\launcher"
     $ch1 = "$dist\games\Deltarune\chapter1_windows\data.win"
     if (Test-Path $ch1) { & python "$repo\tools\xdk\extract_launcher_assets.py" $ch1 "$dist\launcher" }
+    # Personal launcher media (startup video, loading image, key art, icons): launcher-media\, git-ignored.
+    if (Test-Path "$repo\launcher-media") { & python "$repo\tools\xdk\prepare_launcher_media.py" "$repo\launcher-media" "$dist\launcher" }
     if ($DataWin) {
         $gameDir = Split-Path (Resolve-Path $DataWin)
         if (-not $Game) {
