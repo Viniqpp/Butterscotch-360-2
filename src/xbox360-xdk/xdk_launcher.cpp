@@ -17,7 +17,10 @@
 #include <cstring>
 #include <cmath>
 #include <stdint.h>
+#include <xaudio2.h>
+#include <xmedia2.h>
 #include "stb_image.h" // implementation lives in d3d9_renderer.cpp
+#include "image_decoder.h"
 #include "xdk_launcher.h"
 
 void xdkLog(const char* fmt, ...);
@@ -38,6 +41,19 @@ float g_screenW = 1280.0f, g_screenH = 720.0f;
 struct Cover { IDirect3DTexture9* tex; int w, h; char key[64]; };
 Cover g_covers[16];
 int g_coverCount;
+
+IDirect3DPixelShader9* g_psShine;  // gradient sheen over text / the loading bar
+IDirect3DTexture9* g_depth;        // Deltarune Ch1 survey background (IMAGE_DEPTH), optional
+int g_depthW, g_depthH;
+IDirect3DTexture9* g_uiFont;       // baked Segoe UI sheet (launcher\font.png), optional
+float g_glyphX[95], g_glyphY[95], g_glyphAdv[95];
+float g_glyphCellW, g_glyphLine;
+int g_uiFontW, g_uiFontH;
+IXAudio2* g_xa;
+IXAudio2MasteringVoice* g_master;
+struct Sfx { BYTE* pcm; UINT32 bytes; IXAudio2SourceVoice* voice; };
+Sfx g_sfx[3]; // move, select, back
+enum { SFX_MOVE, SFX_SELECT, SFX_BACK };
 
 struct Entry { char label[48]; char path[260]; char coverKey[64]; };
 struct Section { const char* title; const char* emptyHint; Entry entries[24]; int count; };
@@ -116,6 +132,22 @@ bool initDevice() {
     if (FAILED(D3DXCompileShader(ps, (UINT)strlen(ps), NULL, NULL, "main", "ps_2_0", 0, &code, NULL, NULL))) return false;
     g_dev->CreatePixelShader((const DWORD*)code->GetBufferPointer(), &g_ps);
     code->Release();
+    // Sheen: a white gradient band sliding across the screen, screen-blended into the
+    // drawn pixels only (alpha untouched), like Discord's animated gradient role names.
+    static const char* shine =
+        "sampler2D s0 : register(s0);\n"
+        "float4 k : register(c0);\n" // x: phase, y: wavelength (px), z: strength
+        "float4 main(float2 t : TEXCOORD0, float4 c : TEXCOORD1, float2 p : VPOS) : COLOR0 {\n"
+        "  float4 b = tex2D(s0, t) * c;\n"
+        "  float w = 0.5 + 0.5 * sin((p.x + p.y * 0.6) / k.y * 6.2832 - k.x);\n"
+        "  w = w * w * w * k.z;\n"
+        "  b.rgb = b.rgb + (1 - b.rgb) * w;\n"
+        "  return b;\n"
+        "}\n";
+    if (SUCCEEDED(D3DXCompileShader(shine, (UINT)strlen(shine), NULL, NULL, "main", "ps_3_0", 0, &code, NULL, NULL))) {
+        g_dev->CreatePixelShader((const DWORD*)code->GetBufferPointer(), &g_psShine);
+        code->Release();
+    }
     static const D3DVERTEXELEMENT9 decl[] = {
         { 0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
         { 0, 16, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
@@ -159,6 +191,15 @@ void shutdown() {
     g_dev->BlockUntilIdle();
     for (DWORD s = 0; s < 4; s++) g_dev->SetTexture(s, NULL);
     releaseTex(g_white); releaseTex(g_font); releaseTex(g_vignette); releaseTex(g_icon); releaseTex(g_wordmark);
+    releaseTex(g_depth); releaseTex(g_uiFont);
+    if (g_psShine) { g_psShine->Release(); g_psShine = NULL; }
+    for (int i = 0; i < 3; i++) {
+        if (g_sfx[i].voice) { g_sfx[i].voice->DestroyVoice(); g_sfx[i].voice = NULL; }
+        free(g_sfx[i].pcm);
+        g_sfx[i].pcm = NULL;
+    }
+    if (g_master) { g_master->DestroyVoice(); g_master = NULL; }
+    if (g_xa) { g_xa->Release(); g_xa = NULL; } // the game creates its own audio system
     for (int i = 0; i < g_coverCount; i++) releaseTex(g_covers[i].tex);
     g_coverCount = 0;
     if (g_vs) { g_dev->SetVertexShader(NULL); g_vs->Release(); g_vs = NULL; }
@@ -174,7 +215,7 @@ void quad(IDirect3DTexture9* tex, float x, float y, float w, float h,
         { x, y, 0, 1, u0, v0, r, g, b, a }, { x + w, y + h, 0, 1, u1, v1, r, g, b, a }, { x, y + h, 0, 1, u0, v1, r, g, b, a },
     };
     g_dev->SetTexture(0, tex);
-    D3DTEXTUREFILTERTYPE filter = tex == g_font ? D3DTEXF_POINT : D3DTEXF_LINEAR; // crisp pixel font
+    D3DTEXTUREFILTERTYPE filter = tex == g_font || tex == g_depth ? D3DTEXF_POINT : D3DTEXF_LINEAR; // crisp pixel art
     g_dev->SetSamplerState(0, D3DSAMP_MINFILTER, filter);
     g_dev->SetSamplerState(0, D3DSAMP_MAGFILTER, filter);
     g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, v, sizeof(Vert));
@@ -184,9 +225,31 @@ void rect(float x, float y, float w, float h, float r, float g, float b, float a
     quad(g_white, x, y, w, h, 0, 0, 1, 1, r, g, b, a);
 }
 
-float textWidth(const char* s, float scale) { return (float)strlen(s) * 6.0f * scale - scale; }
+float uiFontFactor(float scale) { return 8.0f * scale * 1.5f / g_glyphLine; }
+
+float textWidth(const char* s, float scale) {
+    if (g_uiFont) {
+        float w = 0, f = uiFontFactor(scale);
+        for (; *s; s++) { int c = (unsigned char)*s - 32; if (c >= 0 && c < 95) w += g_glyphAdv[c] * f; }
+        return w;
+    }
+    return (float)strlen(s) * 6.0f * scale - scale;
+}
 
 void text(const char* s, float x, float y, float scale, float r, float g, float b, float a) {
+    if (g_uiFont) {
+        float f = uiFontFactor(scale);
+        y -= 8.0f * scale * 0.3f; // sit on the same baseline as the pixel font
+        for (; *s; s++) {
+            int c = (unsigned char)*s - 32;
+            if (c < 0 || c >= 95) continue;
+            quad(g_uiFont, x - 2.0f * f, y, g_glyphCellW * f, g_glyphLine * f,
+                 g_glyphX[c] / g_uiFontW, g_glyphY[c] / g_uiFontH,
+                 (g_glyphX[c] + g_glyphCellW) / g_uiFontW, (g_glyphY[c] + g_glyphLine) / g_uiFontH, r, g, b, a);
+            x += g_glyphAdv[c] * f;
+        }
+        return;
+    }
     for (; *s; s++, x += 6.0f * scale) {
         int c = (unsigned char)*s;
         if (c >= 'a' && c <= 'z') c -= 32;
@@ -221,8 +284,48 @@ void endFrame() {
     g_dev->Present(NULL, NULL, NULL, NULL);
 }
 
+// A quad with the sliding sheen; wavelength in pixels, speed in radians per second.
+void shineQuad(IDirect3DTexture9* tex, float x, float y, float w, float h, float u0, float v0, float u1, float v1,
+               float a, float wavelength, float speed, float strength, float t) {
+    if (!g_psShine) { quad(tex, x, y, w, h, u0, v0, u1, v1, 1, 1, 1, a); return; }
+    float k[4] = { t * speed, wavelength, strength, 0 };
+    g_dev->SetPixelShader(g_psShine);
+    g_dev->SetPixelShaderConstantF(0, k, 1);
+    quad(tex, x, y, w, h, u0, v0, u1, v1, 1, 1, 1, a);
+    g_dev->SetPixelShader(g_ps);
+}
+
+// Deltarune Chapter 1's survey-program background (DEVICE_OBACK_4): IMAGE_DEPTH drawn four
+// times mirrored about the centre, each layer zooming out and fading; a new layer every 20
+// frames (30 fps), the newest behind. The 320x240 original is stretched to 16:9.
+void depthBackground(float t, float fade) {
+    float frame = t * 30.0f, cx = g_screenW * 0.5f, cy = g_screenH * 0.5f;
+    float sx = g_screenW / 320.0f, sy = g_screenH / 240.0f;
+    int newest = (int)(frame / 20.0f);
+    for (int n = newest; n > newest - 9 && n >= 0; n--) { // newest first: drawn behind
+        float age = frame - n * 20.0f;
+        if (age < 0) continue;
+        float stretch = 1.0f + 0.01f * age;
+        float o = stretch > 2.0f ? (age - 100.0f) * 0.01f : 0.0f;
+        if (o >= 0.5f) continue;
+        float b = age < 20.0f ? -0.2f + 0.01f * age : 0.0f;
+        float alpha = ((0.2f + sinf(age / 34.0f) * 0.2f) - o + b) * fade;
+        if (alpha <= 0.0f) continue;
+        float s = 1.0f + stretch, hw = 160.0f * s * sx, hh = 120.0f * s * sy;
+        quad(g_depth, cx, cy, hw, hh, 0, 0, 1, 1, 1, 1, 1, alpha);        // bottom right
+        quad(g_depth, cx - hw, cy, hw, hh, 1, 0, 0, 1, 1, 1, 1, alpha);   // bottom left (mirrored)
+        quad(g_depth, cx - hw, cy - hh, hw, hh, 1, 1, 0, 0, 1, 1, 1, alpha);
+        quad(g_depth, cx, cy - hh, hw, hh, 0, 1, 1, 0, 1, 1, 1, alpha);
+    }
+}
+
 // Cover art drifting sideways across the background, darkened, with the vignette on top.
 void background(float t, float dim) {
+    if (g_depth) {
+        depthBackground(t, dim / 0.55f > 1.0f ? 1.0f : dim / 0.55f);
+        quad(g_vignette, 0, 0, g_screenW, g_screenH, 0, 0, 1, 1, 1, 1, 1, 1);
+        return;
+    }
     if (g_coverCount > 0) {
         float h = g_screenH, x = -fmodf(t * 30.0f, 1.0f);
         float total = 0;
@@ -238,36 +341,192 @@ void background(float t, float dim) {
     quad(g_vignette, 0, 0, g_screenW, g_screenH, 0, 0, 1, 1, 1, 1, 1, 1);
 }
 
-// Full-width bar at the very bottom; the filled part carries a travelling light wave.
+// Full-width bar at the very bottom: one solid bar growing left to right, with a longer,
+// faster sheen than the wordmark's.
 void waveBar(float progress, float t) {
     const float h = 8.0f, y = g_screenH - h;
     rect(0, y, g_screenW, h, 1, 1, 1, 0.12f);
     float filled = g_screenW * progress;
-    const int slices = 160;
-    float sw = g_screenW / slices;
-    for (int i = 0; i < slices; i++) {
-        float x = i * sw;
-        if (x >= filled) break;
-        float w = (x + sw > filled) ? filled - x : sw;
-        float wave = 0.5f + 0.5f * sinf(x / g_screenW * 6.2832f * 1.5f - t * 3.2f);
-        float a = 0.45f + 0.55f * wave;
-        rect(x, y, w + 0.5f, h, 1, 1, 1, a);
+    if (filled > 0.5f) shineQuad(g_white, 0, y, filled, h, 0, 0, 1, 1, 0.75f, 900.0f, 7.0f, 1.0f, t);
+}
+
+float easeOut(float k) { k = k < 0 ? 0 : (k > 1 ? 1 : k); return 1.0f - (1.0f - k) * (1.0f - k) * (1.0f - k); }
+
+// Logo and wordmark. `intro` is the opening animation time (seconds, < 0 = finished): the
+// logo rises from below, then the wordmark slides out from behind it; both ease out. The
+// wordmark always carries the sheen.
+void brandAnimated(float y, float height, float intro, float t) {
+    float x = 28.0f, iconW = 0;
+    float logoK = intro < 0 ? 1.0f : easeOut((intro - 0.35f) / 0.8f);
+    float wordK = intro < 0 ? 1.0f : easeOut((intro - 1.0f) / 0.9f);
+    if (g_icon) {
+        iconW = height * g_iconW / (float)g_iconH;
+        float rise = (1.0f - logoK) * (g_screenH - y + height);
+        quad(g_icon, x, y + rise, iconW, height, 0, 0, 1, 1, 1, 1, 1, logoK > 0 ? 1.0f : 0.0f);
+    }
+    float wordX = x + iconW + 18.0f;
+    if (g_wordmark && wordK > 0) {
+        float wh = height * 0.72f, ww = wh * g_wordW / (float)g_wordH;
+        float slide = (1.0f - wordK) * (ww + 18.0f); // starts tucked behind the logo
+        RECT clip = { (LONG)(x + iconW * 0.7f), 0, (LONG)g_screenW, (LONG)g_screenH };
+        g_dev->SetScissorRect(&clip);
+        g_dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+        shineQuad(g_wordmark, wordX - slide, y + (height - wh) * 0.5f, ww, wh, 0, 0, 1, 1, 1.0f, 420.0f, 2.6f, 0.85f, t);
+        g_dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
     }
 }
 
 void brand(float y, float height) {
     float x = 28.0f;
-    if (g_icon) {
-        float w = height * g_iconW / (float)g_iconH;
-        quad(g_icon, x, y, w, height, 0, 0, 1, 1, 1, 1, 1, 1);
-        x += w + 18.0f;
-    }
-    if (g_wordmark) {
-        float wh = height * 0.72f, ww = wh * g_wordW / (float)g_wordH;
-        quad(g_wordmark, x, y + (height - wh) * 0.5f, ww, wh, 0, 0, 1, 1, 1, 1, 1, 1);
+    if (g_icon || g_wordmark) {
+        brandAnimated(y, height, -1.0f, GetTickCount() / 1000.0f);
+        return;
     } else {
         text("BUTTERSCOTCH", x, y + height * 0.2f, height * 0.08f, 0.47f, 0.8f, 0.13f, 1);
         text("360", x + textWidth("BUTTERSCOTCH ", height * 0.08f), y + height * 0.2f, height * 0.08f, 0.6f, 0.6f, 0.6f, 1);
+    }
+}
+
+// ---- optional assets ---------------------------------------------------------------
+// launcher\font.png + font.txt: Segoe UI baked at packaging (tools/xdk/bake_launcher_font.py).
+void loadUiFont() {
+    FILE* f = fopen("game:\\launcher\\font.txt", "rb");
+    if (!f) return;
+    int size = 0, line = 0, code, x, y, cw, ch;
+    float adv;
+    bool ok = fscanf(f, "%d %d", &size, &line) == 2;
+    while (ok && fscanf(f, "%d %d %d %d %d %f", &code, &x, &y, &cw, &ch, &adv) == 6)
+        if (code >= 32 && code < 127) {
+            g_glyphX[code - 32] = (float)x; g_glyphY[code - 32] = (float)y; g_glyphAdv[code - 32] = adv;
+            g_glyphCellW = (float)cw; g_glyphLine = (float)ch;
+        }
+    fclose(f);
+    if (ok && g_glyphLine > 0) g_uiFont = loadPng("game:\\launcher\\font.png", &g_uiFontW, &g_uiFontH);
+}
+
+// IMAGE_DEPTH from the player's own Deltarune Chapter 1: launcher\depth.txt (written at
+// packaging by tools/xdk/extract_launcher_assets.py) says where it sits in its texture
+// page; the page is decoded once here and the 160x120 crop cached as launcher\depth.raw.
+void loadDepth(bool allowDecode) {
+    const int W = 160, H = 120;
+    static unsigned char crop[W * H * 4];
+    FILE* f = fopen("game:\\launcher\\depth.raw", "rb");
+    if (f) {
+        bool ok = fread(crop, 1, sizeof(crop), f) == sizeof(crop);
+        fclose(f);
+        if (ok) { g_depth = makeTexture(crop, W, H); g_depthW = W; g_depthH = H; }
+        return;
+    }
+    if (!allowDecode) return;
+    unsigned blob, size, sx, sy, sw, sh, tx, ty, bw;
+    f = fopen("game:\\launcher\\depth.txt", "rb");
+    if (!f) return;
+    bool ok = fscanf(f, "%u %u %u %u %u %u %u %u %u", &blob, &size, &sx, &sy, &sw, &sh, &tx, &ty, &bw) == 9;
+    fclose(f);
+    if (!ok || size > 64u * 1024u * 1024u || sw + tx > W || sh + ty > H) return;
+    f = fopen("game:\\games\\Deltarune\\chapter1_windows\\data.win", "rb");
+    if (!f) return;
+    unsigned char* data = (unsigned char*)malloc(size);
+    ok = data && fseek(f, (long)blob, SEEK_SET) == 0 && fread(data, 1, size, f) == size;
+    fclose(f);
+    int pw = 0, ph = 0;
+    unsigned char* page = ok ? ImageDecoder_decodeToRgba(data, size, true, &pw, &ph) : NULL;
+    free(data);
+    if (!page) return;
+    memset(crop, 0, sizeof(crop));
+    for (unsigned y = 0; y < sh && sy + y < (unsigned)ph; y++)
+        memcpy(crop + ((ty + y) * W + tx) * 4, page + ((size_t)(sy + y) * pw + sx) * 4, sw * 4);
+    free(page);
+    g_depth = makeTexture(crop, W, H);
+    g_depthW = W; g_depthH = H;
+    f = fopen("game:\\launcher\\depth.raw", "wb"); // read-only game:\ (Xenia): just not cached
+    if (f) { fwrite(crop, 1, sizeof(crop), f); fclose(f); }
+}
+
+// Deltarune's menu sounds (launcher\sfx\*.wav, extracted at packaging) on our own XAudio2.
+void loadSfx(int slot, const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return;
+    unsigned char hdr[12];
+    WAVEFORMATEX fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    bool haveFmt = false;
+    if (fread(hdr, 1, 12, f) == 12 && !memcmp(hdr, "RIFF", 4) && !memcmp(hdr + 8, "WAVE", 4)) {
+        unsigned char ck[8];
+        while (fread(ck, 1, 8, f) == 8) {
+            unsigned len = ck[4] | (ck[5] << 8) | (ck[6] << 16) | ((unsigned)ck[7] << 24);
+            if (!memcmp(ck, "fmt ", 4) && len >= 16) {
+                unsigned char b[16];
+                fread(b, 1, 16, f);
+                fseek(f, (long)(len - 16 + (len & 1)), SEEK_CUR);
+                fmt.wFormatTag = WAVE_FORMAT_PCM;
+                fmt.nChannels = b[2] | (b[3] << 8);
+                fmt.nSamplesPerSec = b[4] | (b[5] << 8) | (b[6] << 16) | ((unsigned)b[7] << 24);
+                fmt.wBitsPerSample = b[14] | (b[15] << 8);
+                fmt.nBlockAlign = (WORD)(fmt.nChannels * fmt.wBitsPerSample / 8);
+                fmt.nAvgBytesPerSec = fmt.nSamplesPerSec * fmt.nBlockAlign;
+                haveFmt = (b[0] | (b[1] << 8)) == 1 && fmt.wBitsPerSample == 16 && fmt.nChannels >= 1 && fmt.nChannels <= 2;
+            } else if (!memcmp(ck, "data", 4) && haveFmt && len < 8u * 1024u * 1024u) {
+                Sfx& sx = g_sfx[slot];
+                sx.pcm = (BYTE*)malloc(len);
+                if (sx.pcm && fread(sx.pcm, 1, len, f) == len) {
+                    for (unsigned i = 0; i + 1 < len; i += 2) { BYTE t = sx.pcm[i]; sx.pcm[i] = sx.pcm[i + 1]; sx.pcm[i + 1] = t; } // LE -> Xenon
+                    sx.bytes = len;
+                    if (FAILED(g_xa->CreateSourceVoice(&sx.voice, &fmt))) sx.voice = NULL;
+                }
+                break;
+            } else {
+                fseek(f, (long)(len + (len & 1)), SEEK_CUR);
+            }
+        }
+    }
+    fclose(f);
+}
+
+void initAudio() {
+    if (FAILED(XAudio2Create(&g_xa, 0, XAUDIO2_DEFAULT_PROCESSOR)) || !g_xa) { g_xa = NULL; return; }
+    if (FAILED(g_xa->CreateMasteringVoice(&g_master))) { g_master = NULL; return; }
+    loadSfx(SFX_MOVE, "game:\\launcher\\sfx\\move.wav");
+    loadSfx(SFX_SELECT, "game:\\launcher\\sfx\\select.wav");
+    loadSfx(SFX_BACK, "game:\\launcher\\sfx\\back.wav");
+}
+
+void playSfx(int slot) {
+    Sfx& sx = g_sfx[slot];
+    if (!sx.voice || !sx.pcm) return;
+    sx.voice->Stop();
+    sx.voice->FlushSourceBuffers();
+    XAUDIO2_BUFFER b;
+    memset(&b, 0, sizeof(b));
+    b.AudioBytes = sx.bytes;
+    b.pAudioData = sx.pcm;
+    b.Flags = XAUDIO2_END_OF_STREAM;
+    sx.voice->SubmitSourceBuffer(&b);
+    sx.voice->Start();
+}
+
+// Startup video (launcher\intro.wmv, WMV9 as the 360's XMV player expects), else a note.
+void playIntroVideo() {
+    if (GetFileAttributesA("game:\\launcher\\intro.wmv") != INVALID_FILE_ATTRIBUTES && g_xa) {
+        XMEDIA_XMV_CREATE_PARAMETERS params;
+        ZeroMemory(&params, sizeof(params));
+        params.createType = XMEDIA_CREATE_FROM_FILE;
+        params.createFromFile.szFileName = "game:\\launcher\\intro.wmv";
+        params.dwAudioStreamId = XMEDIA_STREAM_ID_USE_DEFAULT;
+        params.dwVideoStreamId = XMEDIA_STREAM_ID_USE_DEFAULT;
+        IXMedia2XmvPlayer* player = NULL;
+        if (SUCCEEDED(XMedia2CreateXmvPlayer(g_dev, g_xa, &params, &player)) && player) {
+            player->Play(0, 0); // blocks until the movie ends
+            player->Release();
+            return;
+        }
+    }
+    DWORD start = GetTickCount();
+    while (GetTickCount() - start < 2000) {
+        beginFrame(0, 0, 0);
+        const char* msg = "no vido found :(";
+        text(msg, (g_screenW - textWidth(msg, 4.0f)) * 0.5f, g_screenH * 0.5f - 16.0f, 4.0f, 1, 1, 1, 1);
+        endFrame();
     }
 }
 
@@ -379,13 +638,27 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
     QueryPerformanceCounter(&start);
 #define LAUNCHER_TIME() (QueryPerformanceCounter(&now), (float)((now.QuadPart - start.QuadPart) / (double)freq.QuadPart))
 
+    // ---- opening: black screen, the logo rises, the wordmark slides out of it ----
+    initAudio();
+    g_icon = loadPng("game:\\launcher\\icon.png", &g_iconW, &g_iconH);
+    g_wordmark = loadPng("game:\\launcher\\wordmark.png", &g_wordW, &g_wordH);
+    loadUiFont();
+    const float brandH = 54.0f, brandY = g_screenH - 8.0f - 18.0f - 54.0f;
+    float introStart = LAUNCHER_TIME();
+    for (float it = 0; it < 2.2f; it = LAUNCHER_TIME() - introStart) {
+        beginFrame(0, 0, 0);
+        brandAnimated(brandY, brandH, it, LAUNCHER_TIME());
+        endFrame();
+    }
+
     // ---- loading screen: each step advances the bar; at least 1.6 s on screen ----
     const int steps = 3 + 16;
+    float loadStart = LAUNCHER_TIME();
     int done = 0;
     float shown = 0.0f;
     for (int step = 0; ; step++) {
-        if (step == 0) g_icon = loadPng("game:\\launcher\\icon.png", &g_iconW, &g_iconH);
-        else if (step == 1) g_wordmark = loadPng("game:\\launcher\\wordmark.png", &g_wordW, &g_wordH);
+        if (step == 0) loadDepth(true); // decodes Chapter 1's page once, then cached
+        else if (step == 1) { /* logo and font loaded during the opening */ }
         else if (step == 2) scanGames();
         else if (step - 3 < 16) { // covers for whatever was found, then the general ones
             static const char* general[] = { "deltarune", "undertale" };
@@ -399,17 +672,19 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
         float t = LAUNCHER_TIME(), target = (float)done / steps;
         shown += (target - shown) * 0.15f;
         if (shown > target) shown = target;
-        beginFrame(0.267f, 0.267f, 0.267f);
-        background(t, 0.55f);
-        float brandH = 54.0f;
-        brand(g_screenH - 8.0f - 18.0f - brandH, brandH);
+        beginFrame(0, 0, 0);
+        float fadeIn = (t - loadStart) / 1.0f; // the background fades in after the opening
+        background(t, 0.55f * (fadeIn > 1.0f ? 1.0f : fadeIn));
+        brandAnimated(brandY, brandH, -1.0f, t);
         float s = 4.0f;
-        text("LOADING...", g_screenW - 28.0f - textWidth("LOADING...", s), g_screenH - 8.0f - 18.0f - brandH * 0.5f - 4.0f * s, s, 1, 1, 1, 1);
+        text("LOADING...", g_screenW - 28.0f - textWidth("LOADING...", s), brandY + brandH * 0.5f - 4.0f * s, s, 1, 1, 1, 1);
         waveBar(shown < 0.02f ? 0.02f : shown, t);
         endFrame();
-        if (done >= steps && t > 1.6f && shown > 0.98f) break;
+        if (done >= steps && t - loadStart > 1.6f && shown > 0.98f) break;
         if (done >= steps) shown += (1.0f - shown) * 0.08f + 0.004f;
     }
+
+    playIntroVideo();
 
     // ---- hub ----
     int section = g_sections[0].count ? 0 : (g_sections[1].count ? 1 : (g_sections[2].count ? 2 : 0));
@@ -421,12 +696,14 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
     for (;;) {
         WORD edge = pressed();
         Section& sec = g_sections[section];
-        if (edge & XINPUT_GAMEPAD_RIGHT_SHOULDER) { section = (section + 1) % 3; tabSlide = 1.0f; }
-        if (edge & XINPUT_GAMEPAD_LEFT_SHOULDER) { section = (section + 2) % 3; tabSlide = -1.0f; }
-        if ((edge & XINPUT_GAMEPAD_DPAD_RIGHT) && selected[section] + 1 < g_sections[section].count) selected[section]++;
-        if ((edge & XINPUT_GAMEPAD_DPAD_LEFT) && selected[section] > 0) selected[section]--;
-        if (edge & XINPUT_GAMEPAD_Y) { fastLoad = !fastLoad; writeFastLoad(fastLoad); }
+        if (edge & XINPUT_GAMEPAD_RIGHT_SHOULDER) { section = (section + 1) % 3; tabSlide = 1.0f; playSfx(SFX_MOVE); }
+        if (edge & XINPUT_GAMEPAD_LEFT_SHOULDER) { section = (section + 2) % 3; tabSlide = -1.0f; playSfx(SFX_MOVE); }
+        if ((edge & XINPUT_GAMEPAD_DPAD_RIGHT) && selected[section] + 1 < g_sections[section].count) { selected[section]++; playSfx(SFX_MOVE); }
+        if ((edge & XINPUT_GAMEPAD_DPAD_LEFT) && selected[section] > 0) { selected[section]--; playSfx(SFX_MOVE); }
+        if (edge & XINPUT_GAMEPAD_Y) { fastLoad = !fastLoad; writeFastLoad(fastLoad); playSfx(SFX_BACK); }
         if ((edge & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START)) && sec.count > 0) {
+            playSfx(SFX_SELECT);
+            Sleep(250); // let the select sound play before the game takes over
             _snprintf(outPath, outSize - 1, "%s", g_sections[section].entries[selected[section]].path);
             outPath[outSize - 1] = 0;
             chosen = true;
@@ -434,8 +711,8 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
         }
         float t = LAUNCHER_TIME();
         tabSlide *= 0.82f;
-        beginFrame(0.03f, 0.03f, 0.05f);
-        background(t, 0.22f);
+        beginFrame(0, 0, 0);
+        background(t, g_depth ? 0.45f : 0.22f);
         brand(36.0f, 40.0f);
 
         // Metro pivot headers: the current section large and white, the others trailing in grey.
@@ -525,6 +802,8 @@ void XdkLauncher_showLoading(void* device) {
     if (!g_dev || !initDevice()) { shutdown(); return; }
     g_icon = loadPng("game:\\launcher\\icon.png", &g_iconW, &g_iconH);
     g_wordmark = loadPng("game:\\launcher\\wordmark.png", &g_wordW, &g_wordH);
+    loadUiFont();
+    loadDepth(false);
     loadCover("deltarune");
     loadCover("undertale");
     g_loadingRun = true;

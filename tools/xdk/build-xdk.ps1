@@ -113,6 +113,12 @@ if ($Package) {
         New-Item -ItemType Directory -Force "$dist\$d" | Out-Null
     }
     if (Test-Path "$repo\assets\launcher") { Copy-Item "$repo\assets\launcher\*" "$dist\launcher\" -Recurse -Force }
+    # Launcher extras built from the player's own files (never stored in the repo): the
+    # Segoe UI font sheet from this PC, and Deltarune Chapter 1's survey background and
+    # menu sounds from their data.win.
+    & python "$repo\tools\xdk\bake_launcher_font.py" "$dist\launcher"
+    $ch1 = "$dist\games\Deltarune\chapter1_windows\data.win"
+    if (Test-Path $ch1) { & python "$repo\tools\xdk\extract_launcher_assets.py" $ch1 "$dist\launcher" }
     if ($DataWin) {
         $gameDir = Split-Path (Resolve-Path $DataWin)
         if (-not $Game) {
