@@ -54,6 +54,7 @@ IXAudio2MasteringVoice* g_master;
 struct Sfx { BYTE* pcm; UINT32 bytes; IXAudio2SourceVoice* voice; };
 Sfx g_sfx[3]; // move, select, back
 enum { SFX_MOVE, SFX_SELECT, SFX_BACK };
+bool g_bgCovers = true; // loading screens: sliding cover art when there is any
 
 struct Entry { char label[48]; char path[260]; char coverKey[64]; };
 struct Section { const char* title; const char* emptyHint; Entry entries[24]; int count; };
@@ -227,6 +228,16 @@ void rect(float x, float y, float w, float h, float r, float g, float b, float a
 
 float uiFontFactor(float scale) { return 8.0f * scale * 1.5f / g_glyphLine; }
 
+void heart(float x, float y, float scale) {
+    int c = '@' - 32;
+    float u = (c % 16) * 6.0f / 96.0f, v = (c / 16) * 8.0f / 32.0f;
+    quad(g_font, x, y, 6.0f * scale, 8.0f * scale, u, v, u + 6.0f / 96.0f, v + 8.0f / 32.0f, 1, 0, 0, 1);
+}
+
+void blackout(float a) { // fade-to-black overlay for transitions
+    if (a > 0.0f) rect(0, 0, g_screenW, g_screenH, 0, 0, 0, a > 1.0f ? 1.0f : a);
+}
+
 float textWidth(const char* s, float scale) {
     if (g_uiFont) {
         float w = 0, f = uiFontFactor(scale);
@@ -322,7 +333,7 @@ void depthBackground(float t, float fade) {
 
 // Cover art drifting sideways across the background, darkened, with the vignette on top.
 void background(float t, float dim) {
-    if (g_depth) {
+    if (g_depth && !(g_bgCovers && g_coverCount > 0)) {
         depthBackground(t, dim / 0.55f > 1.0f ? 1.0f : dim / 0.55f);
         quad(g_vignette, 0, 0, g_screenW, g_screenH, 0, 0, 1, 1, 1, 1, 1, 1);
         return;
@@ -526,7 +537,9 @@ void playIntroVideo() {
     while (GetTickCount() - start < 2000) {
         beginFrame(0, 0, 0);
         const char* msg = "no vido found :(";
-        text(msg, (g_screenW - textWidth(msg, 4.0f)) * 0.5f, g_screenH * 0.5f - 16.0f, 4.0f, 1, 1, 1, 1);
+        float e = (GetTickCount() - start) / 1000.0f, a = e / 0.3f;
+        if ((2.0f - e) / 0.3f < a) a = (2.0f - e) / 0.3f;
+        text(msg, (g_screenW - textWidth(msg, 4.0f)) * 0.5f, g_screenH * 0.5f - 16.0f, 4.0f, 1, 1, 1, a > 1.0f ? 1.0f : a);
         endFrame();
     }
 }
@@ -656,7 +669,7 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
     const int steps = 3 + 16;
     float loadStart = LAUNCHER_TIME();
     int done = 0;
-    float shown = 0.0f;
+    float shown = 0.0f, leaving = -1.0f;
     for (int step = 0; ; step++) {
         if (step == 0) loadDepth(true); // decodes Chapter 1's page once, then cached
         else if (step == 1) { /* logo and font loaded during the opening */ }
@@ -680,8 +693,10 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
         float s = 4.0f;
         text("LOADING...", g_screenW - 28.0f - textWidth("LOADING...", s), brandY + brandH * 0.5f - 4.0f * s, s, 1, 1, 1, 1);
         waveBar(shown < 0.02f ? 0.02f : shown, t);
+        if (leaving >= 0.0f) blackout((t - leaving) / 0.45f);
         endFrame();
-        if (done >= steps && t - loadStart > 1.6f && shown > 0.98f) break;
+        if (leaving >= 0.0f && t - leaving >= 0.45f) break;
+        if (leaving < 0.0f && done >= steps && t - loadStart > 1.6f && shown > 0.98f) leaving = t;
         if (done >= steps) shown += (1.0f - shown) * 0.08f + 0.004f;
     }
 
@@ -694,8 +709,11 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
     bool chosen = false;
     bool fastLoad = readFastLoad();
     g_prevButtons = 0xFFFF; // ignore buttons still held from the dashboard
+    g_bgCovers = false;     // the hub sits on the survey background
+    float hubStart = LAUNCHER_TIME();
+    leaving = -1.0f;
     for (;;) {
-        WORD edge = pressed();
+        WORD edge = leaving < 0.0f ? pressed() : 0;
         Section& sec = g_sections[section];
         if (edge & XINPUT_GAMEPAD_RIGHT_SHOULDER) { section = (section + 1) % 3; tabSlide = 1.0f; playSfx(SFX_MOVE); }
         if (edge & XINPUT_GAMEPAD_LEFT_SHOULDER) { section = (section + 2) % 3; tabSlide = -1.0f; playSfx(SFX_MOVE); }
@@ -704,24 +722,28 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
         if (edge & XINPUT_GAMEPAD_Y) { fastLoad = !fastLoad; writeFastLoad(fastLoad); playSfx(SFX_BACK); }
         if ((edge & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START)) && sec.count > 0) {
             playSfx(SFX_SELECT);
-            Sleep(250); // let the select sound play before the game takes over
             _snprintf(outPath, outSize - 1, "%s", g_sections[section].entries[selected[section]].path);
             outPath[outSize - 1] = 0;
             chosen = true;
-            break;
+            leaving = LAUNCHER_TIME(); // fade out (also lets the select sound play), then go
         }
         float t = LAUNCHER_TIME();
+        if (leaving >= 0.0f && t - leaving >= 0.5f) break;
+        // Entrance: element k rises 140 px from below, 70 ms after the previous one.
+        float since = t - hubStart;
+#define RISE(k) ((1.0f - easeOut((since - 0.07f * (k)) / 0.55f)) * 140.0f)
+#define SHOW(k) (easeOut((since - 0.07f * (k)) / 0.35f))
         tabSlide *= 0.82f;
         beginFrame(0, 0, 0);
         background(t, g_depth ? 0.45f : 0.22f);
-        brand(36.0f, 40.0f);
+        brand(36.0f + RISE(0), 40.0f);
 
         // Metro pivot headers: the current section large and white, the others trailing in grey.
         float hx = 56.0f + tabSlide * 120.0f;
         for (int k = 0; k < 3; k++) {
             int s = (section + k) % 3;
-            float sc = k == 0 ? 7.0f : 5.0f, a = k == 0 ? 1.0f : 0.35f;
-            text(g_sections[s].title, hx, k == 0 ? 112.0f : 112.0f + 2.0f * 8.0f, sc, 1, 1, 1, a);
+            float sc = k == 0 ? 7.0f : 5.0f, a = (k == 0 ? 1.0f : 0.35f) * SHOW(1);
+            text(g_sections[s].title, hx, (k == 0 ? 112.0f : 112.0f + 2.0f * 8.0f) + RISE(1), sc, 1, 1, 1, a);
             hx += textWidth(g_sections[s].title, sc) + 48.0f;
         }
 
@@ -739,6 +761,7 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
             float x = 56.0f + e * (tileW + gap) - scroll;
             if (x > g_screenW || x + tileW < 0) continue;
             bool sel = e == selected[section];
+            float top = 210.0f + RISE(2 + e); // tiles rise one after another
             Cover* c = coverFor(cur.entries[e].coverKey);
             if (sel) rect(x - 6, top - 6, tileW + 12, tileH + 12, 1.0f, 1.0f, 0.0f, 1.0f); // Deltarune yellow
             if (c) {
@@ -752,14 +775,17 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
             }
             rect(x, top + tileH - 52.0f, tileW, 52.0f, 0, 0, 0, 0.6f);
             float labelX = x + 14.0f;
-            if (sel) { text("@", labelX, top + tileH - 38.0f, 3.0f, 1, 0, 0, 1); labelX += 24.0f; }
+            if (sel) { heart(labelX, top + tileH - 38.0f, 3.0f); labelX += 24.0f; }
             text(cur.entries[e].label, labelX, top + tileH - 38.0f, 3.0f, 1, 1, 1, 1);
         }
-        text("(A) PLAY    (LB/RB) SECTION    (LEFT/RIGHT) MOVE", 56.0f, g_screenH - 60.0f, 2.0f, 1, 1, 1, 0.55f);
+        float hintY = g_screenH - 60.0f + RISE(6), hintA = SHOW(6);
+        text("(A) PLAY    (LB/RB) SECTION    (LEFT/RIGHT) MOVE", 56.0f, hintY, 2.0f, 1, 1, 1, 0.55f * hintA);
         // Fast load: every texture compressed (DXT) and preloaded behind the loading screen.
         const char* fl = fastLoad ? "(Y) FAST LOAD: ON" : "(Y) FAST LOAD: OFF";
-        text(fl, g_screenW - 56.0f - textWidth(fl, 2.0f), g_screenH - 60.0f, 2.0f, fastLoad ? 1.0f : 1.0f,
-             fastLoad ? 1.0f : 1.0f, fastLoad ? 0.0f : 1.0f, fastLoad ? 1.0f : 0.55f);
+        text(fl, g_screenW - 56.0f - textWidth(fl, 2.0f), hintY, 2.0f, 1.0f, 1.0f, fastLoad ? 0.0f : 1.0f,
+             (fastLoad ? 1.0f : 0.55f) * hintA);
+        blackout(1.0f - since / 0.4f);                         // fade in
+        if (leaving >= 0.0f) blackout((t - leaving) / 0.45f);  // fade out
         endFrame();
     }
     shutdown();
