@@ -418,6 +418,22 @@ static void xdkMaybeWarp(VMContext* vm) {
     xdkLog("BS: warp room %s not found\n", g_warpRoom);
 }
 
+// Diagnostic, CONFIG.JSN "hideObject": "<object name>": every instance of that object is
+// kept invisible, to find which object causes a rendering problem on real hardware.
+static char g_hideObject[64];
+
+static void xdkHideObject(Runner* runner) {
+    if (!g_hideObject[0]) return;
+    DataWin* dw = runner->vmContext ? runner->vmContext->dataWin : NULL;
+    if (!dw) return;
+    for (ptrdiff_t i = 0; i < arrlen(runner->instances); i++) {
+        Instance* inst = runner->instances[i];
+        if (inst && inst->objectIndex >= 0 && (uint32_t)inst->objectIndex < dw->objt.count &&
+            dw->objt.objects[inst->objectIndex].name && !strcmp(dw->objt.objects[inst->objectIndex].name, g_hideObject))
+            inst->visible = false;
+    }
+}
+
 static WORD xdkScriptedButtons(uint32_t step) {
     WORD mask = 0;
     for (int i = 0; i < g_inputScriptCount; i++)
@@ -658,6 +674,8 @@ VOID __cdecl main() {
         JsonValue* compress = JsonReader_getJsonValueByKey(configRoot, "compressTextures");
         if (compress && JsonReader_isBool(compress))
             ((D3D9Renderer*)renderer)->compressTextures = JsonReader_getBool(compress);
+        JsonValue* hide = JsonReader_getJsonValueByKey(configRoot, "hideObject");
+        if (hide && JsonReader_getString(hide)) strncpy(g_hideObject, JsonReader_getString(hide), sizeof(g_hideObject) - 1);
         JsonValue* warp = JsonReader_getJsonValueByKey(configRoot, "warpRoom");
         JsonValue* warpStep = JsonReader_getJsonValueByKey(configRoot, "warpStep");
         if (warp && JsonReader_getString(warp) && warpStep && JsonReader_isNumber(warpStep)) {
@@ -872,6 +890,7 @@ VOID __cdecl main() {
             if (gameFramesRan > 0) RunnerKeyboard_beginFrame(runner->keyboard);
             g_scriptStep++;
             xdkMaybeWarp(vm);
+            xdkHideObject(runner);
             updateNativeGamepad(runner, &state.Gamepad, controllerConnected);
             // delta_time (microseconds): fixed step, so time-driven code (e.g. Deltarune
             // Ch5's music-synced pillars/lyrics) advances in step with the game.
