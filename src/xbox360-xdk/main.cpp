@@ -420,7 +420,27 @@ static void xdkMaybeWarp(VMContext* vm) {
 
 // Diagnostic, CONFIG.JSN "hideObject": "<object name>": every instance of that object is
 // kept invisible, to find which object causes a rendering problem on real hardware.
-static char g_hideObject[64];
+static char g_hideObject[256];
+
+// "a,b*,*c*": comma-separated names; a leading/trailing * matches any prefix/suffix.
+static bool xdkNameMatches(const char* name, const char* patterns) {
+    if (!name) return false;
+    char buf[64];
+    for (const char* p = patterns; *p; ) {
+        size_t len = strcspn(p, ",");
+        if (len < sizeof(buf)) {
+            memcpy(buf, p, len); buf[len] = 0;
+            bool head = buf[0] == '*', tail = len > 0 && buf[len - 1] == '*';
+            char* core = buf + (head ? 1 : 0);
+            if (tail && len > 1) buf[len - 1] = 0;
+            const char* hit = strstr(name, core);
+            if (hit && (head || hit == name) && (tail || !strcmp(hit, core))) return true;
+        }
+        p += len;
+        if (*p == ',') p++;
+    }
+    return false;
+}
 
 static void xdkHideObject(Runner* runner) {
     if (!g_hideObject[0]) return;
@@ -429,7 +449,7 @@ static void xdkHideObject(Runner* runner) {
     for (ptrdiff_t i = 0; i < arrlen(runner->instances); i++) {
         Instance* inst = runner->instances[i];
         if (inst && inst->objectIndex >= 0 && (uint32_t)inst->objectIndex < dw->objt.count &&
-            dw->objt.objects[inst->objectIndex].name && !strcmp(dw->objt.objects[inst->objectIndex].name, g_hideObject))
+            xdkNameMatches(dw->objt.objects[inst->objectIndex].name, g_hideObject))
             inst->visible = false;
     }
 }
