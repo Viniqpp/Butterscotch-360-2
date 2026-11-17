@@ -380,8 +380,18 @@ static bool d3d9SqueezePage(D3D9Renderer* dr, uint32_t p) {
 
 // Frees least-recently-used pages not drawn this frame until `bytes` fit under `limit`;
 // when every page is in use, compresses full-colour ones in place instead.
+#define D3D9_MIN_FREE_MEMORY (48u * 1024u * 1024u)
+
 static bool d3d9MakeRoom(D3D9Renderer* dr, uint32_t bytes, uint32_t limit) {
     bool idled = false;
+    // Never let a new page push free memory under the floor: shrink the limit instead.
+    MEMORYSTATUS ms;
+    GlobalMemoryStatus(&ms);
+    if (ms.dwAvailPhys < D3D9_MIN_FREE_MEMORY + bytes) {
+        uint32_t shortBy = (uint32_t)(D3D9_MIN_FREE_MEMORY + bytes - ms.dwAvailPhys);
+        uint32_t tight = dr->textureBytesAllocated + bytes > shortBy ? dr->textureBytesAllocated + bytes - shortBy : 0;
+        if (tight < limit) limit = tight;
+    }
     while (dr->textureBytesAllocated + bytes > limit) {
         int32_t victim = -1, squeeze = -1;
         for (uint32_t p = 0; p < dr->originalTexturePageCount; p++) {
@@ -935,8 +945,11 @@ static void d3d9LoaderRequest(D3D9Renderer* dr, uint32_t i, bool wait) {
         dest->Release(); // size differed or decode failed: fall back to the copy below
     }
     if (!data) {
-        logWarn("BS: could not decode TXTR page %u\n", i);
-        dr->pageFailed[i] = 1;
+        MEMORYSTATUS ms;
+        GlobalMemoryStatus(&ms);
+        bool lowMemory = ms.dwAvailPhys < 2u * D3D9_MIN_FREE_MEMORY; // allocation failure, not bad data
+        logWarn("BS: could not decode TXTR page %u%s\n", i, lowMemory ? " (low memory, will retry)" : "");
+        dr->pageFailed[i] = lowMemory ? 2 : 1;
     } else if (!d3d9UploadTimed(dr, i, data, w, h)) {
         dr->pageFailed[i] = 2; // no room right now: retried shortly (d3d9PageEx)
     }
@@ -972,7 +985,19 @@ static void d3d9Init(Renderer* renderer, DataWin* dataWin) {
     dr->gameH = (int32_t)dataWin->gen8.defaultWindowHeight;
     dr->blendMode = bm_normal;
     dr->textureBytesAllocated = 0;
-    dr->maxTextureBytes = 256u * 1024u * 1024u; // Undertale needs ~170 MB; 512 MB console RAM
+    // Budget from the memory really free now (data.win already parsed): leave room for the
+    // runner, audio and the loader threads' decode buffers. A real console has far less
+    // free than Xenia reports; a fixed 256 MB ran Deltarune Ch4 out of memory.
+    {
+        MEMORYSTATUS ms;
+        GlobalMemoryStatus(&ms);
+        SIZE_T reserve = 160u * 1024u * 1024u, avail = ms.dwAvailPhys;
+        SIZE_T budget = avail > reserve ? avail - reserve : 0;
+        if (budget > 256u * 1024u * 1024u) budget = 256u * 1024u * 1024u;
+        if (budget < 64u * 1024u * 1024u) budget = 64u * 1024u * 1024u;
+        dr->maxTextureBytes = (uint32_t)budget;
+        logInfo("D3D9: texture budget %u MB (%u MB free at start)\n", (unsigned)(budget >> 20), (unsigned)(avail >> 20));
+    }
     renderer->blendFactors.src = bm_src_alpha;
     renderer->blendFactors.dst = bm_inv_src_alpha;
     renderer->blendFactors.srcAlpha = bm_src_alpha;
@@ -1136,11 +1161,11 @@ static void d3d9PrefetchRoom(D3D9Renderer* dr, Runner* runner) {
     DataWin* dw = dr->base.dataWin;
     if (!dw || !dr->loader) return;
     int queued = 0;
-    for (ptrdiff_t i = 0; i < arrlen(runner->instances) && queued < 24; i++) {
+    for (ptrdiff_t i = 0; i < arrlen(runner->instances) && queued < 8; i++) {
         Instance* inst = runner->instances[i];
         if (!inst || inst->spriteIndex < 0 || (uint32_t)inst->spriteIndex >= dw->sprt.count) continue;
         Sprite* sp = &dw->sprt.sprites[inst->spriteIndex];
-        for (uint32_t f = 0; f < sp->textureCount && queued < 24; f++) {
+        for (uint32_t f = 0; f < sp->textureCount && queued < 8; f++) {
             int32_t t = sp->tpagIndices ? sp->tpagIndices[f] : -1;
             if (t < 0 || (uint32_t)t >= dw->tpag.count) continue;
             int32_t page = dw->tpag.items[t].texturePageId;

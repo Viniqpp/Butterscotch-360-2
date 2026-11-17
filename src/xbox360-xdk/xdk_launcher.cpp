@@ -376,6 +376,20 @@ void waveBar(float progress, float t) {
     if (filled > 0.5f) shineQuad(g_white, 0, y, filled, h, 0, 0, 1, 1, 0.75f, 900.0f, 7.0f, 1.0f, t);
 }
 
+bool readFastLoad();
+
+void loadingLabel(float centerY, float t, bool fastWarn) {
+    const float s = 4.0f;
+    float x = g_screenW - 28.0f - textWidth("LOADING...", s), y = centerY - 4.0f * s;
+    text("LOADING", x, y, s, 1, 1, 1, 1);
+    static const char* dots[] = { "", ".", "..", "..." };
+    text(dots[(int)(t * 2.5f) % 4], x + textWidth("LOADING", s), y, s, 1, 1, 1, 1);
+    if (fastWarn) {
+        const char* note = "FAST LOAD IS ON: THE FIRST BOOT OF EACH GAME TAKES A WHILE";
+        text(note, g_screenW - 28.0f - textWidth(note, 1.6f), y - 26.0f, 1.6f, 1.0f, 1.0f, 0.0f, 0.85f);
+    }
+}
+
 float easeOut(float k) { k = k < 0 ? 0 : (k > 1 ? 1 : k); return 1.0f - (1.0f - k) * (1.0f - k) * (1.0f - k); }
 
 // Logo and wordmark. `intro` is the opening animation time (seconds, < 0 = finished): the
@@ -818,7 +832,8 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
         background(t, 0.55f * (fadeIn > 1.0f ? 1.0f : fadeIn));
         brandAnimated(brandY, brandH, -1.0f, t);
         float s = 4.0f;
-        text("LOADING...", g_screenW - 28.0f - textWidth("LOADING...", s), brandY + brandH * 0.5f - 4.0f * s, s, 1, 1, 1, 1);
+        (void)s;
+        loadingLabel(brandY + brandH * 0.5f, t, false); // the launcher itself loads quickly either way
         waveBar(shown < 0.02f ? 0.02f : shown, t);
         if (leaving >= 0.0f) blackout((t - leaving) / 0.45f);
         endFrame();
@@ -939,6 +954,7 @@ bool XdkLauncher_run(void* device, char* outPath, int outSize) {
 // devices belong to one thread at a time, so ownership is handed over and back.
 namespace {
 volatile bool g_loadingRun;
+bool g_fastLoadNote; // fast load on: warn that the first boot is slow
 HANDLE g_loadingThread;
 
 DWORD WINAPI loadingThread(LPVOID) {
@@ -955,7 +971,8 @@ DWORD WINAPI loadingThread(LPVOID) {
         background(t, 0.55f);
         float brandH = 54.0f, s = 4.0f;
         brand(g_screenH - 8.0f - 18.0f - brandH, brandH);
-        text("LOADING...", g_screenW - 28.0f - textWidth("LOADING...", s), g_screenH - 8.0f - 18.0f - brandH * 0.5f - 4.0f * s, s, 1, 1, 1, 1);
+        (void)s;
+        loadingLabel(g_screenH - 8.0f - 18.0f - brandH * 0.5f, t, g_fastLoadNote);
         waveBar(shown < 0.02f ? 0.02f : shown, t);
         endFrame();
     }
@@ -976,6 +993,7 @@ void XdkLauncher_showLoading(void* device) {
     g_loadingTex = loadPng("game:\\launcher\\loading.png", &lw, &lh);
     loadCover("deltarune");
     loadCover("undertale");
+    g_fastLoadNote = readFastLoad();
     g_loadingRun = true;
     g_dev->ReleaseThreadOwnership();
     g_loadingThread = CreateThread(NULL, 64 * 1024, loadingThread, NULL, 0, NULL);
@@ -1005,7 +1023,8 @@ void XdkLauncher_drawLoadingFrame(float progress) {
     background(t, 0.55f);
     float brandH = 54.0f, sc = 4.0f;
     brand(g_screenH - 8.0f - 18.0f - brandH, brandH);
-    text("LOADING...", g_screenW - 28.0f - textWidth("LOADING...", sc), g_screenH - 8.0f - 18.0f - brandH * 0.5f - 4.0f * sc, sc, 1, 1, 1, 1);
+    (void)sc;
+    loadingLabel(g_screenH - 8.0f - 18.0f - brandH * 0.5f, t, g_fastLoadNote);
     waveBar(g_loadingShown, t);
     endFrame();
 }
