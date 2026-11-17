@@ -39,7 +39,8 @@ $screen = ([System.Windows.Forms.Screen]::AllScreens | Where-Object { -not $_.Pr
 if (-not $screen) { $screen = [System.Windows.Forms.Screen]::PrimaryScreen }
 $b = $screen.WorkingArea
 for ($i = 0; $i -lt 50 -and $p.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 200; $p.Refresh() }
-[W]::SetWindowPos($p.MainWindowHandle, [IntPtr]::Zero, $b.X + 20, $b.Y + 20, 1300, 780, 0x0040) | Out-Null
+# Always on top while testing: screenshots copy the screen area, so they must only ever show Xenia.
+[W]::SetWindowPos($p.MainWindowHandle, [IntPtr](-1), $b.X + 20, $b.Y + 20, 1300, 780, 0x0040) | Out-Null
 
 $plan = @{}
 foreach ($k in ($Keys -split "," | Where-Object { $_ })) { $t, $s = $k -split ":", 2; $plan[[int]$t] = $s }

@@ -2428,8 +2428,19 @@ static void d3d9BlitTexture(D3D9Renderer* dr, void* tex, int32_t allocW, int32_t
     dev->SetPixelShaderConstantF(D3D9_FOG_REGISTER, noFog, 1);
     float x0 = dx * dstScale, y0 = dy * dstScale, x1 = (dx + w) * dstScale, y1 = (dy + h) * dstScale;
     float xs[4] = { x0, x1, x1, x0 }, ys[4] = { y0, y0, y1, y1 };
-    d3d9DrawTextureQuad(dr, tex, xs, ys, (float)sx / allocW, (float)sy / allocH,
-                        (float)(sx + w) / allocW, (float)(sy + h) / allocH, 0xFFFFFF, 1.0f);
+    // Exact 1:1 copy: point sampling, nudged a quarter texel so no lookup sits on a texel
+    // edge. On the console those edges rounded differently per triangle and every restore
+    // slid one triangle by a pixel: Ch4's church diagonal cut. Xenia's math is exact.
+    DWORD minF, magF;
+    dev->GetSamplerState(0, D3DSAMP_MINFILTER, &minF);
+    dev->GetSamplerState(0, D3DSAMP_MAGFILTER, &magF);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    float du = 0.25f / (allocW * dstScale), dv = 0.25f / (allocH * dstScale);
+    d3d9DrawTextureQuad(dr, tex, xs, ys, (float)sx / allocW + du, (float)sy / allocH + dv,
+                        (float)(sx + w) / allocW + du, (float)(sy + h) / allocH + dv, 0xFFFFFF, 1.0f);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, minF);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, magF);
     dev->SetPixelShader(shader);
     dev->SetPixelShaderConstantF(D3D9_FOG_REGISTER, dr->fog, 1);
     if (shader) shader->Release();
@@ -3182,4 +3193,62 @@ int D3D9Renderer_preloadStep(Renderer* r, int* total) {
     }
     *total = considered;
     return pending;
+}
+
+// Debug capture (Back + RB on the pad): the frame about to be presented and the
+// application surface, as BMPs on the drive, to see what the real GPU produced.
+static void d3d9WriteBmp(const char* path, const DWORD* argb, UINT w, UINT h, UINT pitchTexels) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    UINT row = (w * 3 + 3) & ~3u, size = 54 + row * h;
+    unsigned char hdr[54] = { 'B', 'M' };
+    #define PUT32(o, v) { hdr[o] = (unsigned char)(v); hdr[o + 1] = (unsigned char)((v) >> 8); hdr[o + 2] = (unsigned char)((v) >> 16); hdr[o + 3] = (unsigned char)((v) >> 24); }
+    PUT32(2, size); PUT32(10, 54); PUT32(14, 40); PUT32(18, w); PUT32(22, h);
+    hdr[26] = 1; hdr[28] = 24; PUT32(34, row * h);
+    #undef PUT32
+    fwrite(hdr, 1, 54, f);
+    unsigned char* line = (unsigned char*)calloc(row, 1);
+    for (int y = (int)h - 1; y >= 0 && line; y--) { // BMP rows go bottom-up
+        for (UINT x = 0; x < w; x++) {
+            DWORD c = argb[(size_t)y * pitchTexels + x];
+            line[x * 3] = (unsigned char)c; line[x * 3 + 1] = (unsigned char)(c >> 8); line[x * 3 + 2] = (unsigned char)(c >> 16);
+        }
+        fwrite(line, 1, row, f);
+    }
+    free(line);
+    fclose(f);
+}
+
+static void d3d9WriteTiledTexture(IDirect3DTexture9* tex, UINT w, UINT h, const char* path) {
+    D3DLOCKED_RECT lr;
+    DWORD* lin = (DWORD*)malloc((size_t)w * h * 4);
+    if (!lin || FAILED(tex->LockRect(0, &lr, NULL, D3DLOCK_READONLY))) { free(lin); return; }
+    XGUntileSurface(lin, w * 4, NULL, lr.pBits, w, h, NULL, 4);
+    tex->UnlockRect(0);
+    d3d9WriteBmp(path, lin, w, h, w);
+    free(lin);
+}
+
+void D3D9Renderer_capture(Renderer* r, int index) {
+    D3D9Renderer* dr = (D3D9Renderer*)r;
+    IDirect3DDevice9* dev = Dev(dr);
+    if (!dr->sceneActive || dr->boundTarget != -1) return;
+    flushBatch(dr);
+    char path[64];
+    UINT w = (UINT)((dr->windowW + 31) & ~31), h = (UINT)((dr->windowH + 31) & ~31);
+    IDirect3DTexture9* shot = NULL;
+    if (SUCCEEDED(dev->CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &shot, NULL)) && shot) {
+        dev->Resolve(D3DRESOLVE_RENDERTARGET0, NULL, shot, NULL, 0, 0, NULL, 1.0f, 0, NULL);
+        dev->BlockUntilIdle();
+        _snprintf(path, sizeof(path), "game:\\capture%02d_frame.bmp", index);
+        d3d9WriteTiledTexture(shot, w, h, path);
+        shot->Release();
+    }
+    D3D9Surface* app = d3d9Surface(dr, dr->appSurface);
+    if (app && app->tex && app->hasContent) {
+        dev->BlockUntilIdle();
+        _snprintf(path, sizeof(path), "game:\\capture%02d_appsurface.bmp", index);
+        d3d9WriteTiledTexture((IDirect3DTexture9*)app->tex, (UINT)(app->allocW * app->scale), (UINT)(app->allocH * app->scale), path);
+    }
+    logInfo("D3D9: capture %d written\n", index);
 }

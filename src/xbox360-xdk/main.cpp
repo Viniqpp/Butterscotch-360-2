@@ -24,6 +24,7 @@
 #include "d3d9_renderer.h"
 #include "xaudio2_audio.h"
 #include "xdk_file_system.h"
+static bool g_captureRequested; // Back + RB pressed: capture the next presented frame
 
 // Debug output is invisible on a retail/RGH console without xbdm, so mirror
 // every line to game:\butterscotch.log. Write-through keeps the last lines
@@ -255,6 +256,11 @@ static void platformSwapBuffers(D3D9Renderer* renderer) {
     if (!renderer || !renderer->pd3dDevice) return;
     IDirect3DDevice9* device = (IDirect3DDevice9*)renderer->pd3dDevice;
 
+    if (g_captureRequested && renderer->sceneActive) { // Back + RB: save what the GPU drew
+        g_captureRequested = false;
+        static int captureIndex = 0;
+        D3D9Renderer_capture((Renderer*)renderer, captureIndex++);
+    }
     if (renderer->sceneActive) {
         HRESULT hr = device->EndScene();
         renderer->sceneActive = false;
@@ -303,7 +309,7 @@ static void xdkLoadInputScript(void) {
     if (!f) return;
     static const struct { const char* name; WORD mask; } names[] = {
         { "A", XINPUT_GAMEPAD_A }, { "B", XINPUT_GAMEPAD_B }, { "X", XINPUT_GAMEPAD_X },
-        { "Y", XINPUT_GAMEPAD_Y }, { "START", XINPUT_GAMEPAD_START }, { "BACK", XINPUT_GAMEPAD_BACK },
+        { "Y", XINPUT_GAMEPAD_Y }, { "START", XINPUT_GAMEPAD_START }, { "BACK", XINPUT_GAMEPAD_BACK }, { "RB", XINPUT_GAMEPAD_RIGHT_SHOULDER },
         { "UP", XINPUT_GAMEPAD_DPAD_UP }, { "DOWN", XINPUT_GAMEPAD_DPAD_DOWN },
         { "LEFT", XINPUT_GAMEPAD_DPAD_LEFT }, { "RIGHT", XINPUT_GAMEPAD_DPAD_RIGHT },
     };
@@ -869,6 +875,9 @@ VOID __cdecl main() {
         }
         if (controllerConnected) {
             buttons = state.Gamepad.wButtons;
+            if ((buttons & XINPUT_GAMEPAD_BACK) && (buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER) &&
+                !(prevButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER))
+                g_captureRequested = true;
 
             const SHORT deadzone = 16384;
             SHORT lx = state.Gamepad.sThumbLX;
