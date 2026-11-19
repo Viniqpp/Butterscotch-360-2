@@ -4957,6 +4957,11 @@ static RValue builtin_os_get_language(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED 
     return RValue_makeOwnedString(safeStrdup("en"));
 }
 
+// os_get_config(): the build configuration name; games are always built as "Default" here.
+static RValue builtin_os_get_config(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeOwnedString(safeStrdup("Default"));
+}
+
 static RValue builtin_os_get_region(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
     return RValue_makeOwnedString(safeStrdup("US"));
 }
@@ -9821,6 +9826,19 @@ static RValue builtin_window_set_fullscreen(VMContext* ctx, RValue* args, MAYBE_
         runner->setWindowFullscreen(fullscreen);
     }
     return RValue_makeUndefined();
+}
+
+// application_get_position(): [x1, y1, x2, y2] of the application surface in the window.
+// shortcut: reports the whole window, not the letterboxed area; fine while games only use it for mouse mapping.
+static RValue builtin_application_get_position(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    int32_t w = (int32_t) ctx->dataWin->gen8.defaultWindowWidth, h = (int32_t) ctx->dataWin->gen8.defaultWindowHeight;
+    if (ctx->runner != nullptr && ctx->runner->getWindowSize != nullptr) ctx->runner->getWindowSize(&w, &h);
+    GMLArray* out = GMLArray_create(ctx->dataWin, 4);
+    *GMLArray_slot(out, 0) = RValue_makeReal(0.0);
+    *GMLArray_slot(out, 1) = RValue_makeReal(0.0);
+    *GMLArray_slot(out, 2) = RValue_makeReal((GMLReal) w);
+    *GMLArray_slot(out, 3) = RValue_makeReal((GMLReal) h);
+    return RValue_makeArray(out);
 }
 
 static RValue builtin_window_get_width(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
@@ -17627,6 +17645,12 @@ static RValue builtin_tilemap_get_tileset(VMContext* ctx, RValue* args, MAYBE_UN
     return RValue_makeReal((GMLReal) data->backgroundIndex);
 }
 
+// tilemap_get_frame(tilemapElementId): current animation frame of the tilemap.
+// shortcut: tilemaps are drawn unanimated (frame 0), so this matches what is on screen; animate both together if a game needs it.
+static RValue builtin_tilemap_get_frame(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeReal(0.0);
+}
+
 // tile_get_index(tiledata): extracts the tileset cell index from a raw tile cell value, masking off the mirror/flip/rotate bits.
 static RValue builtin_tile_get_index(MAYBE_UNUSED VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
     REQUIRE_ARGC_AT_LEAST("tile_get_index", 1, RValue_makeReal(-1.0));
@@ -24823,6 +24847,7 @@ void VMBuiltins_registerAll(VMContext* ctx) {
 
     // OS
     VM_registerBuiltin(ctx, "os_get_language", builtin_os_get_language);
+    VM_registerBuiltin(ctx, "os_get_config", builtin_os_get_config);
     VM_registerBuiltin(ctx, "os_get_region", builtin_os_get_region);
     VM_registerBuiltin(ctx, "os_is_paused", builtin_os_is_paused);
 
@@ -25137,6 +25162,7 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "window_set_caption", builtin_window_set_caption);
     VM_registerBuiltin(ctx, "window_get_caption", builtin_window_get_caption);
     VM_registerBuiltin(ctx, "window_get_width", builtin_window_get_width);
+    VM_registerBuiltin(ctx, "application_get_position", builtin_application_get_position);
     VM_registerBuiltin(ctx, "window_get_height", builtin_window_get_height);
     VM_registerBuiltin(ctx, "window_get_x", builtin_window_get_x);
     VM_registerBuiltin(ctx, "window_get_y", builtin_window_get_y);
@@ -25556,6 +25582,7 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "tilemap_get", builtin_tilemap_get);
     VM_registerBuiltin(ctx, "tilemap_get_at_pixel", builtin_tilemap_get_at_pixel);
     VM_registerBuiltin(ctx, "tilemap_get_tileset", builtin_tilemap_get_tileset);
+    VM_registerBuiltin(ctx, "tilemap_get_frame", builtin_tilemap_get_frame);
     VM_registerBuiltin(ctx, "tile_get_index", builtin_tile_get_index);
     VM_registerBuiltin(ctx, "tile_set_index", builtin_tile_set_index);
     VM_registerBuiltin(ctx, "tile_get_mirror", builtin_tile_get_mirror);

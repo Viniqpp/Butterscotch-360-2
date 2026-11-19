@@ -34,7 +34,8 @@ $inputFile = Join-Path $Game "INPUT.TXT"
 if ($Presses) { Set-Content -Encoding ascii $inputFile ($Presses -split ";") } elseif (Test-Path $inputFile) { Remove-Item $inputFile }
 
 Get-Process xenia_canary -ErrorAction SilentlyContinue | Stop-Process -Force
-$p = Start-Process $Xenia -ArgumentList "`"$(Resolve-Path $Game)\default.xex`"" -WorkingDirectory (Split-Path $Xenia) -PassThru
+# Muted: test runs happen while the user is at the PC.
+$p = Start-Process $Xenia -ArgumentList "--mute=true", "`"$(Resolve-Path $Game)\default.xex`"" -WorkingDirectory (Split-Path $Xenia) -PassThru
 $screen = ([System.Windows.Forms.Screen]::AllScreens | Where-Object { -not $_.Primary } | Select-Object -First 1)
 if (-not $screen) { $screen = [System.Windows.Forms.Screen]::PrimaryScreen }
 $b = $screen.WorkingArea
