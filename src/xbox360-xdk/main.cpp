@@ -19,6 +19,7 @@
 #include "json_reader.h"
 #include "utils.h"
 #include "log.h"
+#include "profiler.h"
 #include "stb_ds.h"
 
 #include "d3d9_renderer.h"
@@ -331,6 +332,7 @@ static void xdkLoadInputScript(void) {
 // Watchdog: when the game stops stepping for 5 seconds (an endless GML loop or a
 // stuck wait), log the GML call stack and bytecode position once so freezes
 // reported from the console or Xenia can be traced.
+extern volatile const char* g_d3dPhase; // d3d9_renderer.cpp
 static VMContext* volatile g_watchVm;
 static volatile uint32_t g_loopTick; // bumped every main-loop iteration
 
@@ -345,6 +347,7 @@ static DWORD WINAPI xdkWatchdog(LPVOID) {
         reported = true;
         VMContext* vm = g_watchVm; // racy read of a stopped thread's state: diagnostics only
         xdkLog("BS: HANG: no progress for 5s at step %u, bytecode ip=0x%X\n", g_scriptStep, (unsigned)vm->ip);
+        xdkLog("BS: HANG:   renderer step: %s\n", (const char*)g_d3dPhase);
         int depth = 0;
         for (CallFrame* f = vm->currentCallFrame; f && depth < 12; f = f->parent, depth++)
             if (f->codeIndex < vm->dataWin->code.count)
@@ -355,6 +358,7 @@ static DWORD WINAPI xdkWatchdog(LPVOID) {
 // CONFIG.JSN "heapCheck": true validates the heap after every step and draw and logs
 // the first phase that finds it damaged (slow; for tracking memory corruption).
 static bool g_heapCheck;
+static bool g_profile; // CONFIG.JSN "profile": true logs the costliest GML code with every perf line
 static bool g_heapReported;
 static void xdkHeapCheck(const char* phase, Runner* runner) {
     if (!g_heapCheck || g_heapReported) return;
@@ -708,6 +712,8 @@ VOID __cdecl main() {
             strncpy(g_warpRoom, JsonReader_getString(warp), sizeof(g_warpRoom) - 1);
             g_warpStep = (uint32_t)JsonReader_getDouble(warpStep);
         }
+        JsonValue* prof = JsonReader_getJsonValueByKey(configRoot, "profile");
+        if (prof && JsonReader_isBool(prof)) g_profile = JsonReader_getBool(prof);
         JsonValue* heap = JsonReader_getJsonValueByKey(configRoot, "heapCheck");
         if (heap && JsonReader_isBool(heap)) g_heapCheck = JsonReader_getBool(heap);
         JsonValue* heapRoom = JsonReader_getJsonValueByKey(configRoot, "heapCheckRoom");
@@ -969,13 +975,27 @@ VOID __cdecl main() {
             if (++perfFrames == 60) {
                 MEMORYSTATUS mem;
                 GlobalMemoryStatus(&mem);
-                xdkLog("BS perf: per frame step=%.1fms (%d steps) draw=%.1fms present=%.1fms free=%uMB textures=%uMB steps=%u room=%s\n",
+                xdkLog("BS perf: per frame step=%.1fms (%d steps) draw=%.1fms present=%.1fms free=%uMB textures=%uMB steps=%u inst=%d switches=%u draws=%u quads=%u room=%s\n",
                        perfStepMs / 60.0, perfSteps, perfDrawMs / 60.0, perfPresentMs / 60.0,
                        (unsigned)(mem.dwAvailPhys / (1024 * 1024)),
                        ((D3D9Renderer*)renderer)->textureBytesAllocated >> 20, (unsigned)g_scriptStep,
+                       (int)arrlen(runner->instances), ((D3D9Renderer*)renderer)->targetSwitches / 60,
+                       ((D3D9Renderer*)renderer)->drawCalls / 60, ((D3D9Renderer*)renderer)->quadsDrawn / 60,
                        runner->currentRoom ? runner->currentRoom->name : "?");
                 perfStepMs = perfDrawMs = perfPresentMs = 0.0;
                 perfFrames = perfSteps = 0;
+                ((D3D9Renderer*)renderer)->targetSwitches = 0;
+                ((D3D9Renderer*)renderer)->drawCalls = ((D3D9Renderer*)renderer)->quadsDrawn = 0;
+                if (g_profile && runner->vmContext) {
+                    Profiler** prof = &runner->vmContext->profiler;
+                    if (*prof) {
+                        char* report = Profiler_createReport(*prof, 10, 60);
+                        if (report) { xdkLog("%s\n", report); free(report); }
+                        Profiler_reset(*prof);
+                    } else {
+                        Profiler_setEnabled(prof, true);
+                    }
+                }
             }
 
             Runner_handlePendingRoomChange(runner);

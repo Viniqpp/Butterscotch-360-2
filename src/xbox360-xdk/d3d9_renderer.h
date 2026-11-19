@@ -50,6 +50,8 @@ typedef struct {
     uint32_t* pageBytes;
     uint8_t* pageFailed;   // decode/upload failed: do not retry every draw
     uint32_t frameCounter;
+    uint32_t targetSwitches; // perf log: render target changes since the last perf line
+    uint32_t drawCalls, quadsDrawn; // perf log: GPU draw calls and batched quads since the last perf line
     void* prefetchedRoom;  // Room* whose pages were last prefetched
     void* loader;          // D3D9Loader: background page decoding
     float fog[4];          // gpu_set_fog colour, [3] = 1 while enabled

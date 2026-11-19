@@ -757,8 +757,24 @@ void Runner_drawTileLayer(Runner* runner, RoomLayerTilesData* data, float layerO
     uint32_t borderY = tileset->gms2OutputBorderY;
     uint32_t columns = tileset->gms2TileColumns;
 
-    repeat(data->tilesY, ty) {
-        repeat(data->tilesX, tx) {
+    // Only the cells the current target shows (plus one for rotated/flipped tiles):
+    // drawing whole rooms cost ~9k quads a frame in Deltarune Ch4's church.
+    int32_t txFrom = 0, tyFrom = 0, txTo = (int32_t) data->tilesX, tyTo = (int32_t) data->tilesY;
+    float vx0, vy0, vx1, vy1;
+    if (runner->renderer->vtable->getVisibleRect != nullptr &&
+        runner->renderer->vtable->getVisibleRect(runner->renderer, &vx0, &vy0, &vx1, &vy1)) {
+        txFrom = (int32_t) floorf((vx0 - layerOffsetX) / (float) tileW) - 1;
+        tyFrom = (int32_t) floorf((vy0 - layerOffsetY) / (float) tileH) - 1;
+        txTo = (int32_t) ceilf((vx1 - layerOffsetX) / (float) tileW) + 1;
+        tyTo = (int32_t) ceilf((vy1 - layerOffsetY) / (float) tileH) + 1;
+        if (txFrom < 0) txFrom = 0;
+        if (tyFrom < 0) tyFrom = 0;
+        if (txTo > (int32_t) data->tilesX) txTo = (int32_t) data->tilesX;
+        if (tyTo > (int32_t) data->tilesY) tyTo = (int32_t) data->tilesY;
+    }
+
+    for (int32_t ty = tyFrom; ty < tyTo; ty++) {
+        for (int32_t tx = txFrom; tx < txTo; tx++) {
             uint32_t cell = data->tileData[ty * data->tilesX + tx];
             uint32_t tileIndex = cell & GMS2_TILE_INDEX_MASK;
             if (tileIndex == 0) continue; // 0 = empty
@@ -2909,21 +2925,6 @@ const char* Runner_getProgramDirectory(Runner* runner) {
     return runner->programDirectory;
 }
 
-static void clearDestroyedInstanceReferences(Runner* runner, Instance* destroyedInst) {
-    repeat(arrlen(runner->instances), i) {
-        Instance* inst = runner->instances[i];
-        if (inst == nullptr || !inst->active || inst->destroyed) continue;
-        repeat(inst->selfVars.capacity, slotIndex) {
-            IntRValueEntry* entry = &inst->selfVars.entries[slotIndex];
-            if (entry->key == INT_RVALUE_HASHMAP_EMPTY_KEY) continue;
-            RValue* value = &entry->value;
-            if (value->type == RVALUE_INT32 && value->assetRefType == ASSET_TYPE_INSTANCE &&
-                (uint32_t)value->int32 == destroyedInst->instanceId)
-                *value = RValue_makeInt32(INSTANCE_NOONE);
-        }
-    }
-}
-
 void Runner_executeCleanupEvent(Runner* runner, Instance* inst) {
     if (inst->cleanupEventFired) return;
     inst->cleanupEventFired = true;
@@ -2940,9 +2941,10 @@ void Runner_destroyInstance(MAYBE_UNUSED Runner* runner, Instance* inst, bool ru
     Runner_executeCleanupEvent(runner, inst);
     // A destroyed instance must ALWAYS be not active
     // If a destroyed instance is active, then well, something went VERY wrong
+    // Variables keep the dead id, as in GameMaker: with() and instance_exists() skip
+    // inactive instances. (Rewriting every reference to noone scanned all variables of
+    // all instances on each destroy: milliseconds per frame on Xenon in Ch4's church.)
     inst->active = false;
-
-    clearDestroyedInstanceReferences(runner, inst);
 
 #ifdef ENABLE_VM_TRACING
     GameObject* gameObject = &runner->dataWin->objt.objects[inst->objectIndex];

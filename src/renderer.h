@@ -239,6 +239,9 @@ typedef struct {
     // Unlit 3D state. State changes flush previously submitted geometry.
     void (*setDepthState)(Renderer* renderer, bool test, bool write, bool cull);
     void (*clearDepth)(Renderer* renderer, float depth);
+    // Optional (may be nullptr): world-space bounds the current target shows, so tile layers
+    // can skip off-screen cells. Returns false (outputs untouched) when unknown.
+    bool (*getVisibleRect)(Renderer* renderer, float* x0, float* y0, float* x1, float* y1);
 } RendererVtable;
 
 // ===[ Renderer Base Struct ]===

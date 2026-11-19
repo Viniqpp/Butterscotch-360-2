@@ -149,7 +149,9 @@ static int d3d9ClipQuad(const SpriteVertex* q, SpriteVertex* out, float minX, fl
     return count;
 }
 
+volatile const char* g_d3dPhase = "none"; // last renderer step entered: the watchdog prints it
 static void flushBatch(D3D9Renderer* dr) {
+    g_d3dPhase = "flushBatch";
     if (!dr) return;
     if (!dr->sceneActive) { dr->quadCount = 0; return; }
     if (!dr->vertexData || !dr->triangleData || !dr->pd3dDevice || dr->quadCount == 0) return;
@@ -184,6 +186,7 @@ static void flushBatch(D3D9Renderer* dr) {
             t[3] = q[0]; t[4] = q[2]; t[5] = q[3];
             vertexCount += 6;
         }
+        dr->drawCalls++; dr->quadsDrawn += (uint32_t)dr->quadCount;
         hr = vertexCount ? dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, vertexCount / 3,
                                                 triangles, sizeof(SpriteVertex)) : S_OK;
     }
@@ -300,6 +303,7 @@ static void d3d9DrawTextureQuad(D3D9Renderer* dr, void* texture, const float* x,
     SpriteVertex tri[6] = { q[0], q[1], q[2], q[0], q[2], q[3] };
     IDirect3DDevice9* dev = Dev(dr);
     dev->SetTexture(0, (IDirect3DBaseTexture9*)texture);
+    dr->drawCalls++;
     dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, tri, sizeof(SpriteVertex));
     dr->currentTextureIndex = -1; // next batch rebinds its own texture
 }
@@ -349,40 +353,13 @@ static void d3d9UnbindTextures(D3D9Renderer* dr) {
     for (DWORD stage = 0; stage < 4; stage++) Dev(dr)->SetTexture(stage, NULL);
     dr->currentTextureIndex = -1; // the next batch rebinds its texture
 }
-// Re-encodes a resident full-colour page as DXT5 in place (a quarter of the memory).
-// Used when every page in memory is needed by the current scene.
-static bool d3d9SqueezePage(D3D9Renderer* dr, uint32_t p) {
-    int w = dr->textureWidths[p], h = dr->textureHeights[p];
-    IDirect3DTexture9* old = (IDirect3DTexture9*)dr->textures[p];
-    IDirect3DTexture9* tex = NULL;
-    D3DLOCKED_RECT src, dst;
-    if (w % 4 || h % 4 ||
-        FAILED(Dev(dr)->CreateTexture(w, h, 1, 0, D3DFMT_LIN_DXT5, D3DPOOL_DEFAULT, &tex, NULL)) || !tex)
-        return false;
-    bool ok = false;
-    if (SUCCEEDED(old->LockRect(0, &src, NULL, D3DLOCK_READONLY))) {
-        if (SUCCEEDED(tex->LockRect(0, &dst, NULL, 0))) {
-            ok = SUCCEEDED(XGCompressSurface(dst.pBits, dst.Pitch, w, h, D3DFMT_LIN_DXT5, NULL,
-                                             src.pBits, src.Pitch, D3DFMT_LIN_A8R8G8B8, NULL, 0, 0.0f));
-            tex->UnlockRect(0);
-        }
-        old->UnlockRect(0);
-    }
-    if (!ok) { tex->Release(); return false; }
-    d3d9UnbindTextures(dr);
-    old->Release(); // caller already waited for the GPU
-    dr->textures[p] = tex;
-    dr->textureBytesAllocated -= dr->pageBytes[p];
-    dr->pageBytes[p] = (uint32_t)dst.Pitch * (uint32_t)(h / 4);
-    dr->textureBytesAllocated += dr->pageBytes[p];
-    return true;
-}
-
-// Frees least-recently-used pages not drawn this frame until `bytes` fit under `limit`;
-// when every page is in use, compresses full-colour ones in place instead.
+// Frees least-recently-used pages not drawn this frame until `bytes` fit under `limit`.
+// Never compresses here: DXT-encoding a 2048x2048 page took ~3 s on the main thread
+// (Ch4 ripple rooms froze). A page that does not fit is retried as DXT by a worker.
 #define D3D9_MIN_FREE_MEMORY (48u * 1024u * 1024u)
 
 static bool d3d9MakeRoom(D3D9Renderer* dr, uint32_t bytes, uint32_t limit) {
+    g_d3dPhase = "makeRoom";
     bool idled = false;
     // Never let a new page push free memory under the floor: shrink the limit instead.
     MEMORYSTATUS ms;
@@ -393,24 +370,17 @@ static bool d3d9MakeRoom(D3D9Renderer* dr, uint32_t bytes, uint32_t limit) {
         if (tight < limit) limit = tight;
     }
     while (dr->textureBytesAllocated + bytes > limit) {
-        int32_t victim = -1, squeeze = -1;
+        int32_t victim = -1;
         for (uint32_t p = 0; p < dr->originalTexturePageCount; p++) {
             if (!dr->textures[p]) continue;
             if (dr->pageLastUse[p] != dr->frameCounter &&
                 (victim < 0 || dr->pageLastUse[p] < dr->pageLastUse[victim])) victim = (int32_t)p;
-            if (dr->pageBytes[p] >= (uint32_t)dr->textureWidths[p] * (uint32_t)dr->textureHeights[p] * 4u &&
-                (squeeze < 0 || dr->pageBytes[p] > dr->pageBytes[squeeze])) squeeze = (int32_t)p;
         }
-        if (victim < 0 && squeeze < 0) return false;
+        if (victim < 0) return false;
         if (!idled) { // Xenon does not track resource lifetime: let the GPU finish first
             flushBatch(dr);
             Dev(dr)->BlockUntilIdle();
             idled = true;
-        }
-        if (victim < 0) {
-            if (!d3d9SqueezePage(dr, (uint32_t)squeeze)) return false;
-            logInfo("D3D9: compressed resident page %d to make room\n", squeeze);
-            continue;
         }
         d3d9UnbindTextures(dr);
         ((IDirect3DTexture9*)dr->textures[victim])->Release();
@@ -513,18 +483,10 @@ static uint8_t* d3d9DecodePage(const uint8_t* blob, uint32_t size, bool qoiTitle
 
 // GPU half (main thread): copies a decoded page into a new texture. Negative w = DXT5 blocks.
 static bool d3d9UploadPage(D3D9Renderer* dr, uint32_t i, uint8_t* data, int w, int h) {
+    g_d3dPhase = "uploadPage";
     bool dxt = w < 0;
     if (dxt) w = -w;
     uint32_t bytes = dxt ? (uint32_t)w * (uint32_t)h : (uint32_t)w * (uint32_t)h * 4u;
-    // Full-size page does not fit beside everything drawn this frame: compress it.
-    if (!dxt && !d3d9MakeRoom(dr, bytes, dr->maxTextureBytes)) {
-        uint8_t* blocks = d3d9ToDxt(data, w, h);
-        if (blocks) {
-            bool ok = d3d9UploadPage(dr, i, blocks, -w, h);
-            free(blocks);
-            return ok;
-        }
-    }
     if (!d3d9MakeRoom(dr, bytes, dr->maxTextureBytes)) {
         logWarn("D3D9: no room for texture page %u (%u MB in use, all drawn this frame)\n",
                 i, dr->textureBytesAllocated >> 20);
@@ -882,6 +844,7 @@ static bool d3d9UploadTimed(D3D9Renderer* dr, uint32_t i, uint8_t* data, int w, 
 // Queues the page (ahead of background work) and uploads it once decoded. With
 // `wait`, blocks until it is ready (size queries and primitives cannot skip a frame).
 static void d3d9LoaderRequest(D3D9Renderer* dr, uint32_t i, bool wait) {
+    g_d3dPhase = "loaderRequest";
     D3D9Loader* L = (D3D9Loader*)dr->loader;
     EnterCriticalSection(&L->lock);
     uint8_t st = L->state[i];
@@ -900,6 +863,9 @@ static void d3d9LoaderRequest(D3D9Renderer* dr, uint32_t i, bool wait) {
             dest->Release();
             dest = NULL;
         }
+        // Count it now: pages still decoding hold real memory, and uncounted ones let
+        // several in-flight loads overshoot the budget together (Ch4 ripples: 344 of 256 MB).
+        if (dest) dr->textureBytesAllocated += (uint32_t)t->textureWidth * (uint32_t)t->textureHeight * 4u;
         EnterCriticalSection(&L->lock);
         L->destTex[i] = dest;
         L->destBits[i] = dest ? (uint8_t*)lr.pBits : NULL;
@@ -931,18 +897,18 @@ static void d3d9LoaderRequest(D3D9Renderer* dr, uint32_t i, bool wait) {
     L->state[i] = D3D9_PAGE_IDLE;
     LeaveCriticalSection(&L->lock);
     if (dest) {
+        Texture* t = &dr->base.dataWin->txtr.textures[i];
+        uint32_t reserved = (uint32_t)t->textureWidth * (uint32_t)t->textureHeight * 4u; // counted at request
         dest->UnlockRect(0);
-        if (inTexture) { // already written by the worker: publish it
-            D3DSURFACE_DESC desc;
-            dest->GetLevelDesc(0, &desc);
+        if (inTexture) { // already written by the worker (same size as reserved): publish it
             dr->textures[i] = dest;
             dr->textureWidths[i] = w;
             dr->textureHeights[i] = h;
-            dr->pageBytes[i] = (uint32_t)w * (uint32_t)h * 4u;
-            dr->textureBytesAllocated += dr->pageBytes[i];
+            dr->pageBytes[i] = reserved;
             return;
         }
         dest->Release(); // size differed or decode failed: fall back to the copy below
+        dr->textureBytesAllocated -= reserved;
     }
     if (!data) {
         MEMORYSTATUS ms;
@@ -1199,6 +1165,17 @@ static void d3d9BeginFrame(Renderer* renderer, int32_t gameW, int32_t gameH, int
     if (renderer->runner && renderer->runner->currentRoom != dr->prefetchedRoom) {
         dr->prefetchedRoom = renderer->runner->currentRoom;
         d3d9PrefetchRoom(dr, renderer->runner);
+    }
+    // Take finished loads in: a prefetched page nothing draws would otherwise hold its
+    // memory forever, outside the pages eviction can see.
+    if (dr->loader) {
+        D3D9Loader* L = (D3D9Loader*)dr->loader;
+        for (uint32_t p = 0; p < dr->originalTexturePageCount; p++) {
+            EnterCriticalSection(&L->lock);
+            uint8_t st = L->state[p];
+            LeaveCriticalSection(&L->lock);
+            if (st == D3D9_PAGE_READY || st == D3D9_PAGE_BAD) d3d9LoaderRequest(dr, p, false);
+        }
     }
     d3d9ResetToGameArea(dr);
 
@@ -2093,6 +2070,7 @@ static void d3d9DrawTriangle(Renderer* renderer, float x1, float y1, float x2, f
     setVertex(&v[1], x, y, 0, 0, r, g, b, a);
     transformPoint(dr, x3, y3, &x, &y); bgrToFloatColor(c3, alpha, &r, &g, &b, &a);
     setVertex(&v[2], x, y, 0, 0, r, g, b, a);
+    dr->drawCalls++;
     dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, v, sizeof(SpriteVertex));
     dr->currentTextureIndex = -1;
 }
@@ -2106,6 +2084,26 @@ static void d3d9DrawTextColorModern(Renderer* renderer, const char* text, float 
     uint32_t corners[4] = { (uint32_t)c1, (uint32_t)c2, (uint32_t)c3, (uint32_t)c4 };
     d3d9DrawText(renderer, text, x, y, xs, ys, angle, lineSeparation, corners, alpha);
 }
+// World-space area the current target shows: the viewport's corners mapped back through
+// the inverse of screenTransform's 2D affine part. Leaves the outputs alone if unknown.
+static bool d3d9GetVisibleRect(Renderer* renderer, float* x0, float* y0, float* x1, float* y1) {
+    D3D9Renderer* dr = (D3D9Renderer*)renderer;
+    const float* m = dr->screenTransform.m;
+    float det = m[0] * m[5] - m[4] * m[1];
+    if (det == 0.0f || dr->viewportW <= 0.0f || dr->viewportH <= 0.0f) return false;
+    float cx[4] = { dr->viewportX, dr->viewportX + dr->viewportW, dr->viewportX, dr->viewportX + dr->viewportW };
+    float cy[4] = { dr->viewportY, dr->viewportY, dr->viewportY + dr->viewportH, dr->viewportY + dr->viewportH };
+    for (int k = 0; k < 4; k++) {
+        float px = cx[k] - m[12], py = cy[k] - m[13];
+        float wx = (m[5] * px - m[4] * py) / det, wy = (m[0] * py - m[1] * px) / det;
+        if (k == 0 || wx < *x0) *x0 = wx;
+        if (k == 0 || wx > *x1) *x1 = wx;
+        if (k == 0 || wy < *y0) *y0 = wy;
+        if (k == 0 || wy > *y1) *y1 = wy;
+    }
+    return true;
+}
+
 static void d3d9DrawSpriteTiled(Renderer* renderer, int32_t tpagIndex, float originX, float originY,
                                 float x, float y, float xs, float ys, bool tileX, bool tileY,
                                 float roomW, float roomH, uint32_t color, float alpha) {
@@ -2116,23 +2114,9 @@ static void d3d9DrawSpriteTiled(Renderer* renderer, int32_t tpagIndex, float ori
     float stepX = (float)t->sourceWidth * (xs < 0 ? -xs : xs);
     float stepY = (float)t->sourceHeight * (ys < 0 ? -ys : ys);
     if (stepX <= 0.0f || stepY <= 0.0f) return;
-    // Like GameMaker, tile only the area the current target shows (in both directions):
-    // the viewport's corners mapped back into world space. Falls back to the room.
+    // Like GameMaker, tile only the area the current target shows. Falls back to the room.
     float minX = 0.0f, minY = 0.0f, maxX = roomW, maxY = roomH;
-    const float* m = dr->screenTransform.m;
-    float det = m[0] * m[5] - m[4] * m[1];
-    if (det != 0.0f && dr->viewportW > 0.0f && dr->viewportH > 0.0f) {
-        float cx[4] = { dr->viewportX, dr->viewportX + dr->viewportW, dr->viewportX, dr->viewportX + dr->viewportW };
-        float cy[4] = { dr->viewportY, dr->viewportY, dr->viewportY + dr->viewportH, dr->viewportY + dr->viewportH };
-        for (int k = 0; k < 4; k++) { // inverse of the 2D affine part of screenTransform
-            float px = cx[k] - m[12], py = cy[k] - m[13];
-            float wx = (m[5] * px - m[4] * py) / det, wy = (m[0] * py - m[1] * px) / det;
-            if (k == 0 || wx < minX) minX = wx;
-            if (k == 0 || wx > maxX) maxX = wx;
-            if (k == 0 || wy < minY) minY = wy;
-            if (k == 0 || wy > maxY) maxY = wy;
-        }
-    }
+    d3d9GetVisibleRect(renderer, &minX, &minY, &maxX, &maxY);
     float left = x - originX * xs, top = y - originY * ys; // first tile's top-left
     float startX = tileX ? left - ceilf((left - minX) / stepX) * stepX : left;
     float startY = tileY ? top - ceilf((top - minY) / stepY) * stepY : top;
@@ -2267,6 +2251,7 @@ static void d3d9PrimitiveEnd(Renderer* renderer) {
         if (chosen) texture = (IDirect3DBaseTexture9*)chosen;
         HRESULT hr = Dev(dr)->SetTexture(0, texture);
         if (SUCCEEDED(hr)) {
+            dr->drawCalls++;
             hr = Dev(dr)->DrawPrimitiveUP(type, primitiveCount,
                 dr->primitiveVertexData, sizeof(SpriteVertex));
         }
@@ -2388,6 +2373,7 @@ static bool d3d9CreateSurfaceObjects(D3D9Renderer* dr, D3D9Surface* s, int32_t w
 }
 
 static void d3d9ReleaseSurfaceObjects(D3D9Renderer* dr, D3D9Surface* s) {
+    g_d3dPhase = "surfaceRelease";
     if (s->tex || s->rt) {
         if (dr->sceneActive) { // the GPU may still sample it: Xenon does not track lifetimes
             flushBatch(dr);
@@ -2450,12 +2436,14 @@ static void d3d9BlitTexture(D3D9Renderer* dr, void* tex, int32_t allocW, int32_t
 
 // Switches the render target: id >= 0 is a surface, -1 the back buffer.
 static bool d3d9BindTarget(D3D9Renderer* dr, int32_t id) {
+    g_d3dPhase = "bindTarget";
     D3D9Surface* next = d3d9Surface(dr, id);
     if (id != -1 && !next) return false;
     if (id == dr->boundTarget) return true;
     if (!dr->sceneActive) return false;
     IDirect3DDevice9* dev = Dev(dr);
     flushBatch(dr);
+    dr->targetSwitches++;
     int32_t hostW = (dr->windowW + 7) & ~7, hostH = (dr->windowH + 7) & ~7;
     D3D9Surface* current = d3d9Surface(dr, dr->boundTarget);
     if (current) {
@@ -3088,6 +3076,7 @@ static void d3d9InitializeRendererVtable(void) {
     d3d9RendererVtable.drawText = d3d9DrawTextModern;
     d3d9RendererVtable.drawTextColor = d3d9DrawTextColorModern;
     d3d9RendererVtable.drawSpriteTiled = d3d9DrawSpriteTiled;
+    d3d9RendererVtable.getVisibleRect = d3d9GetVisibleRect;
     d3d9RendererVtable.drawSurfaceTiled = d3d9DrawSurfaceTiled;
     d3d9RendererVtable.primitiveBegin = d3d9PrimitiveBegin;
     d3d9RendererVtable.primitiveBeginTexture = d3d9PrimitiveBeginTexture;
