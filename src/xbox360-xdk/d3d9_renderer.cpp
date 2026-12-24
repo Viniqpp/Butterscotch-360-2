@@ -175,7 +175,10 @@ static void flushBatch(D3D9Renderer* dr) {
         for (int32_t i = 0; i < dr->quadCount; ++i) {
             SpriteVertex* q = source + i * D3D9_VERTS_PER_QUAD;
             SpriteVertex* t = triangles + vertexCount;
-            bool outside = false;
+            bool outside = false, broken = false;
+            for (int k = 0; k < 4; k++) // x - x is 0 only for finite x: NaN/inf positions would reach the GPU
+                if (q[k].x - q[k].x != 0.0f || q[k].y - q[k].y != 0.0f) broken = true;
+            if (broken) continue;
             for (int k = 0; k < 4; k++)
                 if (q[k].x < -farOut || q[k].y < -farOut || q[k].x > tw + farOut || q[k].y > th + farOut) outside = true;
             if (outside) {

@@ -24,6 +24,7 @@
 </PropertyGroup>
 <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Xbox 360'" Label="Configuration">
 <ConfigurationType>Application</ConfigurationType>
+<WholeProgramOptimization>true</WholeProgramOptimization>
 <CharacterSet>MultiByte</CharacterSet>
 <UseOfAtl>false</UseOfAtl>
 </PropertyGroup>
@@ -82,7 +83,7 @@
 <ClCompile>
 <WarningLevel>Level3</WarningLevel>
 <Optimization>Full</Optimization>
-<FavorSizeOrSpeed>Size</FavorSizeOrSpeed>
+<FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
 <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
 <ExceptionHandling>false</ExceptionHandling>
 <RuntimeTypeInfo>false</RuntimeTypeInfo>
